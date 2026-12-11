@@ -35,6 +35,9 @@ class Worker(QObject):
         self.isRunning=False
         #读取文件
         self.imgs = action.load_imgs(self.game_name)
+        #「点击屏幕继续」文字有淡入淡出动画，降低阈值避免闪烁帧漏检导致反应变慢
+        if 'hddianji' in self.imgs:
+            self.imgs['hddianji'][1] = 0.90
 
     def execute_task(self, index, cishu_max):
         """Slot that receives the start signal with parameters"""
@@ -656,10 +659,10 @@ class Worker(QObject):
 
             
             #设定目标，开始查找
-            #进入后
-            want=self.imgs['guding']
-
-            pts = action.locate(screen,want,0)
+            #进入后（固定阵容图标有亮/暗两种开关状态，任一命中即视为在地图中）
+            pts = action.locate(screen,self.imgs['guding'],0)
+            if len(pts) == 0:
+                pts = action.locate(screen,self.imgs['guding2'],0)
             if not len(pts) == 0:
                 self.message_output('正在地图中')
                 for i in ['boss','boss2','jian','jian2']:
@@ -997,7 +1000,23 @@ class Worker(QObject):
                 self.message_output('体力不足 ')
                 return
             
-            for i in ['jujue','querenyuhun','queding','hddianji','hdend',\
+            #快路径：结算画面「点击屏幕继续」一出现立即点击，随后马上重新截屏，
+            #跳过其余全部检测，保证第一时间退出奖励
+            want = self.imgs['hddianji']
+            size = want[0].shape
+            h, w , ___ = size
+            pts = action.locate(screen,want,0)
+            if not len(pts) == 0:
+                self.message_output('点击屏幕继续')
+                xy = action.cheat(pts[0], w, h)
+                action.touch(xy,self.thread_id)
+                t = random.randint(20,40) / 100
+                if self.sleep_fast(t): return
+                continue
+
+            # hddianji(点击屏幕继续)放最前：结算过渡动画期间优先点继续，
+            # 避免其他模板先命中点到奖励上造成停顿
+            for i in ['hddianji','jujue','querenyuhun','queding','hdend',\
                       'hdtiaozhan','hdtiaozhan2','hdfaxian','hdsousuo','hdsousuo2','zhunbei',\
                       'shibai','jixu','liaotianguanbi','hdshengli']:
                 want = self.imgs[i]
