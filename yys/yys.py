@@ -1017,7 +1017,7 @@ class Worker(QObject):
             # hddianji(点击屏幕继续)放最前：结算过渡动画期间优先点继续，
             # 避免其他模板先命中点到奖励上造成停顿
             for i in ['hddianji','jujue','querenyuhun','queding','hdend',\
-                      'hdtiaozhan','hdtiaozhan2','hdfaxian','hdsousuo','hdsousuo2','zhunbei',\
+                      'hdtiaozhan6','hdtiaozhan','hdtiaozhan2','hdfaxian','hdsousuo','hdsousuo2','zhunbei',\
                       'shibai','jixu','liaotianguanbi','hdshengli']:
                 want = self.imgs[i]
                 size = want[0].shape
@@ -1041,9 +1041,16 @@ class Worker(QObject):
                             cishu=cishu+1
                             self.message_output('挑战次数：'+str(cishu)+'/'+str(self.cishu_max))
                         t=5
-                    if refresh>6 or cishu>self.cishu_max:
+                    if cishu>self.cishu_max:
                         self.message_output('进攻次数上限')
                         return
+                    if refresh>6:
+                        #连续点击无响应不再退出任务，等30秒后重试，保证长时间挂机不中断
+                        self.message_output('重复点击无响应('+i+')，30秒后重试')
+                        refresh=0
+                        last_click=''
+                        if self.sleep_fast(30): return
+                        break
                     if 'hdsousuo' in i:
                         t=5
                     if i=='hdend':
