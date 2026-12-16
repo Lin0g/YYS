@@ -38,6 +38,15 @@ class Worker(QObject):
         #「点击屏幕继续」文字有淡入淡出动画，降低阈值避免闪烁帧漏检导致反应变慢
         if 'hddianji' in self.imgs:
             self.imgs['hddianji'][1] = 0.90
+        #契灵boss模板：真实截帧验证命中0.87~1.0，阈值0.85兼顾准确与抗动画干扰
+        for ql_name in ['qiling_tiaozhan', 'qiling_shibai', 'qiling_fangqi',
+                        'qiling_jixu', 'qiling_speed', 'qiling_zhijing',
+                        'qiling_battlefail']:
+            if ql_name in self.imgs:
+                self.imgs[ql_name][1] = 0.85
+        #契灵之境标题与主界面有部分相似，单独提高阈值避免误判
+        if 'qiling_zhijing' in self.imgs:
+            self.imgs['qiling_zhijing'][1] = 0.93
 
     def execute_task(self, index, cishu_max):
         """Slot that receives the start signal with parameters"""
@@ -71,7 +80,34 @@ class Worker(QObject):
                 return True
             time.sleep(0.1)
         return False
-    
+
+    #契灵脚本：多尺度模板匹配，兼容窗体/分辨率变化
+    #以 1136x640 为模板基准，把当前画面缩放回基准再匹配，坐标换算回实际画面
+    QL_BASE_W = 1136
+    QL_BASE_H = 640
+
+    def ql_locate(self, screen, name, threshold=None):
+        """返回 [(x,y),...] 为实际画面坐标；找不到返回 []"""
+        want = self.imgs[name]
+        img = want[0]
+        if threshold is None:
+            threshold = want[1]
+        h0, w0 = screen.shape[:2]
+        #计算缩放比例：把实际画面缩到基准尺寸
+        sx = self.QL_BASE_W / w0
+        sy = self.QL_BASE_H / h0
+        if abs(sx - 1.0) < 0.01 and abs(sy - 1.0) < 0.01:
+            base = screen
+        else:
+            import cv2
+            base = cv2.resize(screen, (self.QL_BASE_W, self.QL_BASE_H), interpolation=cv2.INTER_AREA)
+        pts = action.locate(base, [img, threshold, name], 0)
+        #坐标换算回实际画面
+        out = []
+        for (x, y) in pts:
+            out.append([int(round(x / sx)), int(round(y / sy))])
+        return out
+
     ####################################################
     #以下是脚本功能代码
     ####################################################
@@ -625,6 +661,10 @@ class Worker(QObject):
         baoxiang_seen=False
         baoxiang_wait=None
         baoxiang_first=None
+        right_count=0
+        walk_dir='right'
+        last_chest_log=0.0
+        stuck_count=0
         while self.isRunning:   #直到取消，或者出错
             #截屏
             screen=action.screenshot(self.thread_id)
@@ -665,6 +705,47 @@ class Worker(QObject):
                 pts = action.locate(screen,self.imgs['guding2'],0)
             if not len(pts) == 0:
                 self.message_output('正在地图中')
+                #限时宝箱奖励（左下角图标带倒计时，限时消失，最高优先点击领取）
+                #图标有脉冲动画且槽位不固定，滑动窗口扫描红色填充率：
+                #宝箱图标中心为红色实心(>=0.4)，妖气图标红环窗口最高约0.29
+                #注意：action.screenshot返回RGB顺序，红色是第0通道
+                rr = screen[:,:,0].astype(np.int16)
+                gg = screen[:,:,1].astype(np.int16)
+                bb = screen[:,:,2].astype(np.int16)
+                redm = (rr>140)&(rr-gg>50)&(rr-bb>50)
+                chest_pos = None
+                best = 0.0
+                bestx = 0
+                for cx in range(30, 460, 10):
+                    v = redm[471:504, cx-15:cx+16].mean()
+                    if v > best:
+                        best = v
+                        bestx = cx
+                if best >= 0.4:
+                    chest_pos = (bestx + 10, 487)
+                if chest_pos is None and best >= 0.12 and best > last_chest_log + 0.05:
+                    #诊断：接近阈值但未达标时输出，便于定位漏检原因
+                    self.message_output('宝箱检测:最大红色填充%.2f(阈值0.40)' % best)
+                    last_chest_log = best
+                if not chest_pos is None:
+                    self.message_output('发现限时宝箱奖励，点击领取')
+                    xy = action.cheat(chest_pos, 30, 20)
+                    action.touch(xy,self.thread_id)
+                    #奖励弹层不会自动关闭，需点击「点击屏幕继续」(底部居中)退出，
+                    #用jiangli奖励横幅判断弹层是否还在
+                    for _ in range(10):
+                        t = random.randint(80,120) / 100
+                        if self.sleep_fast(t): return
+                        sc2 = action.screenshot(self.thread_id)
+                        if not isinstance(sc2, np.ndarray):
+                            break
+                        p2 = action.locate(sc2, self.imgs['jiangli'], 0)
+                        if len(p2) == 0:
+                            break
+                        self.message_output('点击屏幕继续关闭宝箱奖励弹层')
+                        xy2 = action.cheat((590,612), 60, 10)
+                        action.touch(xy2,self.thread_id)
+                    continue
                 for i in ['boss','boss2','jian','jian2']:
                     want = self.imgs[i]
                     size = want[0].shape
@@ -689,13 +770,33 @@ class Worker(QObject):
                         xy = action.cheat(pts[0], w, h)
                         action.touch(xy,self.thread_id)
                         time.sleep(0.5)
+                        #发现小怪：重置走图方向计数
+                        right_count=0
+                        walk_dir='right'
                         break
 
                 if len(pts)==0:
                     refresh=0
                     if not boss_done:
-                        self.message_output('向右走')
-                        xy = action.cheat(right, 20, 10)
+                        #向右连走10次没发现小怪则改向左走，向左10次没发现再切回向右
+                        if walk_dir=='right':
+                            right_count=right_count+1
+                            if right_count>10:
+                                walk_dir='left'
+                                right_count=0
+                                self.message_output('向右10次未发现小怪，改为向左走')
+                        else:
+                            right_count=right_count+1
+                            if right_count>10:
+                                walk_dir='right'
+                                right_count=0
+                                self.message_output('向左10次未发现小怪，改为向右走')
+                        if walk_dir=='right':
+                            self.message_output('向右走')
+                            xy = action.cheat(right, 20, 10)
+                        else:
+                            self.message_output('向左走')
+                            xy = action.cheat(left, 20, 10)
                         action.touch(xy,self.thread_id)
                         t = random.randint(100,300) / 100
                         if self.sleep_fast(t): return
@@ -782,6 +883,7 @@ class Worker(QObject):
                             time.sleep(0.3)
                     continue
 
+            clicked=False
             for i in ['jujue','querenyuhun',\
                       'tansuo','ying','jiangli','jixu','c28','ditu']:
                 want = self.imgs[i]
@@ -804,15 +906,40 @@ class Worker(QObject):
                         baoxiang_seen=False
                         baoxiang_wait=None
                         baoxiang_first=None
+                        right_count=0
+                        walk_dir='right'
                     if refresh>6 or cishu>self.cishu_max:
                         self.message_output('进攻次数上限')
                         return
                     self.message_output(i)
                     xy = action.cheat(pts[0], w, h )
                     action.touch(xy,self.thread_id)
+                    clicked=True
+                    stuck_count=0
                     t = random.randint(15,30) / 100
                     if self.sleep_fast(t): return
                     break
+
+            if not clicked:
+                #异常界面兜底：不在地图上且所有模板都未命中时（如误入结界突破），
+                #需连续多次未命中才判定卡死，避免进图加载瞬间箭头先渲染而误点退出
+                stuck_count = stuck_count + 1
+                t = random.randint(25,35) / 100
+                if self.sleep_fast(t): return
+                if stuck_count >= 4:
+                    stuck_count = 0
+                    for i in ['tuichu','tuichu2']:
+                        want = self.imgs[i]
+                        size = want[0].shape
+                        h, w , ___ = size
+                        pts = action.locate(screen,want,0)
+                        if not len(pts) == 0:
+                            self.message_output('异常界面，点击'+i+'返回')
+                            xy = action.cheat(pts[0], w, h)
+                            action.touch(xy,self.thread_id)
+                            t = random.randint(50,80) / 100
+                            if self.sleep_fast(t): return
+                            break
 
     ########################################################
     #百鬼
@@ -1346,55 +1473,121 @@ class Worker(QObject):
                 return
 
     ########################################################
-    #契灵单人
+    #契灵boss（单刷）
+    #流程：主界面点「挑战」→(自动战斗,脚本不干预)→
+    #      胜利后出现9999999伤害界面(点一下加速)→点击屏幕继续→回主界面
+    #      失败后出现「结契失败」→点「放弃结契」→点击屏幕继续→回主界面
+    #      不断重复直到次数上限
     def qilingdanren(self):
-        last_click=''
-        cishu=0
-        
-        refresh=0
-        while self.isRunning:   #直到取消，或者出错
-            #截屏
-            screen=action.screenshot(self.thread_id)
-            
+        cishu = 0               #已完成挑战次数
+        last_state = ''         #上一次处理的界面状态，避免重复计数
+        speed_clicked = False   #本轮是否已点过加速界面
+
+        def wait_gone(name, max_sec=8):
+            """事件驱动等待：点击后等目标界面真正消失才返回，不靠固定时长猜测。
+               返回 True 表示中断或等待超时（异常），应停止脚本。"""
+            deadline = time.time() + max_sec
+            while self.isRunning and time.time() < deadline:
+                if len(self.ql_locate(action.screenshot(self.thread_id), name)) == 0:
+                    return False    #界面已消失，正常
+                if self.sleep_fast(0.15):
+                    return True
+            self.message_output('等待[%s]界面消失超时，停止以免误操作' % name)
+            return True
+
+        def tap(name, pts):
+            """点击：按模板尺寸做随机偏移，返回是否被中断"""
+            w = self.imgs[name][0].shape[1]
+            h = self.imgs[name][0].shape[0]
+            xy = action.cheat(pts[0], w, h)
+            action.touch(xy, self.thread_id)
+            return self.sleep_fast(0.25)
+
+        while self.isRunning:
+            screen = action.screenshot(self.thread_id)
+
             #体力不足
-            want = self.imgs['notili']
-            size = want[0].shape
-            h, w , ___ = size
-            target = screen
-            pts = action.locate(target,want,0)
-            if not len(pts) == 0:
-                self.message_output('体力不足')
+            if len(self.ql_locate(screen, 'notili')) > 0:
+                self.message_output('体力不足，停止')
                 return
 
-            for i in ['jujue','ying','jiangli','jixu','queding',\
-                      'qiling1','mingqi','queren3',\
-                      'tiaozhan5','shibai','xiaozhiren']:
-                want=self.imgs[i]
-                size = want[0].shape
-                h, w , ___ = size
-                target=screen
-                pts=action.locate(target,want,0)
-                if not len(pts)==0:
-                    if last_click==i:
-                        refresh=refresh+1
-                    else:
-                        refresh=0
-                    last_click=i
-                    #self.message_output('重复次数：',refresh)
-                    self.message_output(i)
-                    if i=='tancha' or i=='tiaozhan5':
-                        if refresh==0:
-                            cishu=cishu+1
-                        self.message_output('挑战次数：'+str(cishu)+'/'+str(self.cishu_max))
-                        t = random.randint(50,150) / 100
-                    elif i=='queren3':
-                        t = random.randint(350,450) / 100
-                    else:
-                        t = random.randint(15,30) / 100
-                    if refresh>6 or cishu>self.cishu_max:
-                        self.message_output('进攻次数上限')
+            #---- 战斗失败页（提升式神/御魂那个）：按约定停止 ----
+            if len(self.ql_locate(screen, 'qiling_battlefail')) > 0:
+                self.message_output('战斗失败（普通失败页），脚本停止')
+                return
+
+            #---- 契灵之境地图页（Boss打完退出/探查入口）：第14点不点探查，直接停止 ----
+            # 注意：探查是第4点「御魂/御灵/契灵探查」的功能，本脚本不执行
+            if len(self.ql_locate(screen, 'qiling_zhijing')) > 0:
+                self.message_output('Boss已结束回到契灵之境，停止（探查属于第4点，本脚本不执行）')
+                return
+
+            #---- 状态1：主界面「挑战」按钮 ----
+            pts = self.ql_locate(screen, 'qiling_tiaozhan')
+            if len(pts) > 0:
+                speed_clicked = False    #回到主界面，允许下一轮重新加速
+                if last_state != 'tiaozhan':
+                    cishu = cishu + 1
+                    last_state = 'tiaozhan'
+                if cishu > self.cishu_max:
+                    self.message_output('挑战次数上限：%d/%d' % (cishu - 1, self.cishu_max))
+                    return
+                self.message_output('第%d次挑战，点击挑战' % cishu)
+                if tap('qiling_tiaozhan', pts):
+                    return
+                #等主界面消失（已进入战斗/过场），避免连点挑战
+                if wait_gone('qiling_tiaozhan', 10):
+                    return
+                continue
+
+            #---- 状态2：胜利后 9999999 伤害界面（点击加速跳过）----
+            pts = self.ql_locate(screen, 'qiling_speed')
+            if len(pts) > 0:
+                #伤害跳字界面可能持续数秒，但加速只需点一次，用标志位去重
+                if not speed_clicked:
+                    self.message_output('检测到伤害结算界面，点击加速')
+                    if tap('qiling_speed', pts):
                         return
-                    xy = action.cheat(pts[0], w, h-10 )
-                    action.touch(xy,self.thread_id)
-                    if self.sleep_fast(t): return
-                    break
+                    speed_clicked = True
+                    last_state = 'speed'
+                if self.sleep_fast(0.3):
+                    return
+                continue
+
+            #---- 状态3：结契失败界面 → 点「放弃结契」----
+            pts = self.ql_locate(screen, 'qiling_shibai')
+            if len(pts) > 0:
+                self.message_output('结契失败，放弃结契')
+                fp = self.ql_locate(screen, 'qiling_fangqi')
+                if len(fp) > 0:
+                    if tap('qiling_fangqi', fp):
+                        return
+                else:
+                    #兜底：按基准坐标点击放弃结契按钮中心
+                    sx = screen.shape[1] / self.QL_BASE_W
+                    sy = screen.shape[0] / self.QL_BASE_H
+                    action.touch((int(441 * sx), int(568 * sy)), self.thread_id)
+                    if self.sleep_fast(0.25):
+                        return
+                #事件驱动：等失败界面真正消失，期间不重复点击
+                if wait_gone('qiling_shibai', 8):
+                    return
+                last_state = 'shibai'
+                continue
+
+            #---- 状态4：点击屏幕继续（奖励/结算界面）----
+            pts = self.ql_locate(screen, 'qiling_jixu')
+            if len(pts) > 0:
+                self.message_output('点击屏幕继续')
+                if tap('qiling_jixu', pts):
+                    return
+                #事件驱动：等「点击屏幕继续」界面真正消失（淡出动画可能2秒+），
+                #期间绝不重复点击，避免动画期二次命中点偏误触退回地图
+                if wait_gone('qiling_jixu', 8):
+                    return
+                last_state = 'jixu'
+                continue
+
+            #---- 未匹配到任何已知界面：可能是战斗动画/加载中，等待 ----
+            if self.sleep_fast(0.2):
+                return
