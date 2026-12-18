@@ -1,14 +1,17 @@
-import cv2,time,os,random,sys,mss,copy,subprocess,pyautogui
+import cv2,time,os,random,sys,mss,copy,subprocess,pyautogui,socket,json
 import numpy
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QEvent, QTimer
 from PyQt6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 from PyQt6.QtGui import QIntValidator
 
@@ -50,6 +53,347 @@ def parse_adb_devices(output):
     return devices
 
 
+#常见模拟器的ADB端口：MuMu12(16384+32*n)、雷电/蓝叠(555x)、夜神(620xx)、逍遥(215xx)
+COMMON_ADB_PORTS = (
+    list(range(16384, 16384 + 32 * 8, 32))
+    + [5555, 5557, 5559, 5561]
+    + [62001, 62025, 62026, 62027]
+    + [21503, 21513]
+    + [7555]
+)
+
+
+def connect_common_emulator_ports(adb_path):
+    """用socket快速探测本机常见模拟器ADB端口，并对其执行adb connect。
+
+    模拟器多开的实例只有被adb connect过才会出现在`adb devices`列表里，
+    不主动连接就会"扫不到第二个模拟器"。返回成功发起连接的设备列表。
+    """
+    connected = []
+    for port in COMMON_ADB_PORTS:
+        try:
+            with socket.socket() as sock:
+                sock.settimeout(0.2)
+                if sock.connect_ex(('127.0.0.1', port)) != 0:
+                    continue
+        except OSError:
+            continue
+        device = f'127.0.0.1:{port}'
+        try:
+            subprocess.run(
+                [adb_path, 'connect', device],
+                shell=False, capture_output=True, check=False, timeout=2,
+            )
+            connected.append(device)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return connected
+
+
+def run_adb_devices(adb_path):
+    """执行adb devices并返回设备列表；server刚启动返回空时自动重试一次。"""
+    output = ''
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                [adb_path, 'devices'],
+                shell=False, capture_output=True, check=False, timeout=5,
+            )
+            output = result.stdout.decode('utf-8', errors='replace')
+        except (OSError, subprocess.TimeoutExpired):
+            output = ''
+        devices = parse_adb_devices(output)
+        if devices or attempt == 1:
+            return devices, output
+        #adb server第一次启动时devices只负责拉起服务，稍等再查一次
+        time.sleep(0.8)
+    return [], output
+
+
+def get_device_serial(adb_path, device, timeout=3):
+    """读取设备的ro.serialno，读取失败返回None。"""
+    try:
+        result = subprocess.run(
+            [adb_path, '-s', device, 'shell', 'getprop', 'ro.serialno'],
+            shell=False, capture_output=True, check=False, timeout=timeout,
+        )
+        serial = result.stdout.decode('utf-8', errors='replace').strip()
+        return serial or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _port_pid_map():
+    """返回本机TCP监听端口到进程PID的映射(netstat)，用于把同一台模拟器
+    监听的多个端口别名(如MuMu15的16416/5557)归为一组。"""
+    mapping = {}
+    try:
+        result = subprocess.run(
+            ['netstat', '-ano', '-p', 'TCP'],
+            shell=False, capture_output=True, check=False, timeout=5,
+        )
+        output = result.stdout.decode('utf-8', errors='replace')
+    except (OSError, subprocess.TimeoutExpired):
+        return mapping
+    for line in output.splitlines():
+        fields = line.split()
+        # TCP  127.0.0.1:16416  0.0.0.0:0  LISTENING  2008
+        if len(fields) >= 5 and fields[0] == 'TCP' and fields[3] == 'LISTENING':
+            address = fields[1]
+            if address.startswith('127.0.0.1:'):
+                try:
+                    mapping[int(address.rsplit(':', 1)[1])] = fields[4]
+                except ValueError:
+                    pass
+    return mapping
+
+
+def _device_alias_score(device):
+    """同一模拟器的多个端口别名中，优先保留emulator-N形式，其次是品牌端口。"""
+    if device.startswith('emulator-'):
+        return 0
+    try:
+        port = int(device.rsplit(':', 1)[1])
+    except (IndexError, ValueError):
+        return 4
+    if 16384 <= port < 17408 or port in (21503, 21513):
+        return 1  # MuMu / 逍遥
+    if 62001 <= port <= 62030:
+        return 2  # 夜神
+    if 5555 <= port <= 5585:
+        return 3  # 通用emulator端口
+    return 4
+
+
+def dedupe_adb_devices(adb_path, devices, serial_cache=None):
+    """一台模拟器可能同时以多个别名出现(如emulator-5560、127.0.0.1:5561、
+    127.0.0.1:16480其实是同一台MuMu)，按监听进程PID/serialno去重，
+    每台设备只保留一个入口(优先emulator-N形式)。"""
+    if serial_cache is None:
+        serial_cache = {}
+    pid_map = _port_pid_map()
+
+    def _device_key(device):
+        if device.startswith('127.0.0.1:'):
+            try:
+                port = int(device.rsplit(':', 1)[1])
+            except ValueError:
+                return None
+            #同一实例的多个端口由同一个进程监听
+            return f'pid:{pid_map[port]}' if port in pid_map else None
+        if device.startswith('emulator-'):
+            #emulator-N对应的adb端口是N+1
+            try:
+                port = int(device.split('-', 1)[1]) + 1
+            except (IndexError, ValueError):
+                return None
+            return f'pid:{pid_map[port]}' if port in pid_map else None
+        #USB真机等：按serialno去重
+        if device not in serial_cache:
+            serial_cache[device] = get_device_serial(adb_path, device)
+        serial = serial_cache[device]
+        return f'serial:{serial}' if serial else None
+
+    groups = {}
+    for device in devices:
+        key = _device_key(device) or f'id:{device}'
+        score = _device_alias_score(device)
+        if key not in groups or score < groups[key][0]:
+            groups[key] = (score, device)
+    return [dev for _score, dev in groups.values()]
+
+
+#MuMu实例信息缓存：按端口/进程PID建立 标签 与 名称 两套映射
+_mumu_map_cache = {'time': 0.0, 'map': {
+    'by_port': {}, 'by_pid': {}, 'by_port_name': {}, 'by_pid_name': {},
+}}
+
+
+def get_mumu_instance_map(adb_path, max_age=30):
+    """通过MuMuManager查询MuMu实例信息，返回{'by_port':{端口:标签},'by_pid':{PID:标签}}。
+
+    用于在设备列表里显示实例编号和名字，方便区分多开的模拟器。
+    非MuMu环境或查询失败返回空映射。结果缓存max_age秒。
+    """
+    now = time.time()
+    if now - _mumu_map_cache['time'] < max_age:
+        return _mumu_map_cache['map']
+    by_port, by_pid = {}, {}
+    by_port_name, by_pid_name = {}, {}
+    if adb_path and 'MuMu' in adb_path:
+        manager = os.path.join(os.path.dirname(adb_path), 'MuMuManager.exe')
+        if os.path.isfile(manager):
+            try:
+                result = subprocess.run(
+                    [manager, 'info', '-v', 'all'],
+                    shell=False, capture_output=True, check=False, timeout=5,
+                )
+                output = result.stdout.decode('utf-8', errors='replace')
+                start = output.find('{')
+                if start >= 0:
+                    data = json.loads(output[start:])
+                    for info in data.values():
+                        index = info.get('index', '?')
+                        name = info.get('name') or ''
+                        label = f'MuMu实例{index}「{name}」'
+                        port = info.get('adb_port')
+                        pid = info.get('pid')
+                        if port:
+                            by_port[int(port)] = label
+                            by_port_name[int(port)] = name
+                        if pid:
+                            by_pid[str(pid)] = label
+                            by_pid_name[str(pid)] = name
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                pass
+    _mumu_map_cache['time'] = now
+    _mumu_map_cache['map'] = {
+        'by_port': by_port, 'by_pid': by_pid,
+        'by_port_name': by_port_name, 'by_pid_name': by_pid_name,
+    }
+    return _mumu_map_cache['map']
+
+
+def device_display_name(adb_path, device):
+    """返回设备的友好名称：MuMu实例用其名字，否则原样返回设备ID。
+
+    用于标签页标题等处，如 '正常模拟器-1' 代替 '127.0.0.1:16416'。"""
+    if not device:
+        return device
+    mumu_map = get_mumu_instance_map(adb_path)
+    port = None
+    if device.startswith('127.0.0.1:'):
+        try:
+            port = int(device.rsplit(':', 1)[1])
+        except ValueError:
+            port = None
+    elif device.startswith('emulator-'):
+        #emulator-N对应的adb端口是N+1
+        try:
+            port = int(device.split('-', 1)[1]) + 1
+        except (IndexError, ValueError):
+            port = None
+    name = None
+    if port is not None:
+        name = mumu_map['by_port_name'].get(port)
+        if not name:
+            #emulator-N别名通过监听进程反查MuMu实例
+            pid = _port_pid_map().get(port)
+            if pid is not None:
+                name = mumu_map['by_pid_name'].get(pid)
+    return name or device
+
+
+def build_device_labels(adb_path, devices):
+    """给设备列表生成显示文字：设备ID（MuMu实例N「名字」）。
+
+    返回[(设备ID, 显示文字), ...]，设备ID用于adb -s，显示文字仅供人看。
+    """
+    mumu_map = get_mumu_instance_map(adb_path)
+    pid_map = _port_pid_map()
+    entries = []
+    for device in devices:
+        port = None
+        if device.startswith('127.0.0.1:'):
+            try:
+                port = int(device.rsplit(':', 1)[1])
+            except ValueError:
+                port = None
+        elif device.startswith('emulator-'):
+            #emulator-N对应的adb端口是N+1
+            try:
+                port = int(device.split('-', 1)[1]) + 1
+            except (IndexError, ValueError):
+                port = None
+        label = None
+        if port is not None:
+            label = mumu_map['by_port'].get(port)
+            if label is None:
+                #emulator-N别名通过监听进程反查MuMu实例
+                pid = pid_map.get(port)
+                if pid is not None:
+                    label = mumu_map['by_pid'].get(pid)
+        entries.append((device, f'{device}（{label}）' if label else device))
+    return entries
+
+
+class _LoadingOverlay(QWidget):
+    """覆盖在设备列表上的加载层，动画提示正在检测设备，并挡住列表点击。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setStyleSheet('background-color: rgba(248, 249, 251, 235);')
+        self._dots = 0
+        self.label = QLabel('正在检测设备…', self)
+        self.label.setStyleSheet(
+            'color: #666; background: transparent; font-size: 14px;'
+        )
+        layout = QVBoxLayout(self)
+        layout.addStretch(1)
+        layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch(1)
+        self.timer = QTimer(self)
+        self.timer.setInterval(350)
+        self.timer.timeout.connect(self._animate)
+        self.timer.start()
+        #跟随列表大小变化
+        parent.installEventFilter(self)
+        self.hide()
+
+    def _animate(self):
+        self._dots = (self._dots + 1) % 4
+        self.label.setText('正在检测设备' + '·' * self._dots)
+
+    def eventFilter(self, obj, event):
+        if obj is self.parent() and event.type() == QEvent.Type.Resize:
+            self.setGeometry(self.parent().rect())
+        return False
+
+
+class DeviceScanWorker(QThread):
+    """后台ADB扫描线程：所有子进程调用都不占用UI线程，弹窗不再卡顿。
+
+    每2秒扫描一次；支持request_refresh立即触发；结果通过scan_result信号
+    发回UI线程。"""
+    scan_result = pyqtSignal(object)
+
+    def __init__(self, adb_path, interval=2.0):
+        super().__init__()
+        self.adb_path = adb_path
+        self.interval = interval
+        self.serial_cache = {}
+        self._stop = False
+        self._requested = True  #启动后立即扫一次
+
+    def request_refresh(self):
+        self._requested = True
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        while not self._stop:
+            if self._requested:
+                self._requested = False
+                self.scan_result.emit(self._scan())
+            #分片睡眠，便于快速响应停止/立即刷新请求
+            deadline = time.time() + self.interval
+            while not self._stop and not self._requested and time.time() < deadline:
+                time.sleep(0.1)
+
+    def _scan(self):
+        result = {'devices': [], 'status': '', 'error': None}
+        try:
+            connect_common_emulator_ports(self.adb_path)
+            devices, _output = run_adb_devices(self.adb_path)
+            devices = dedupe_adb_devices(self.adb_path, devices, self.serial_cache)
+            result['devices'] = build_device_labels(self.adb_path, devices)
+            result['status'] = f'已刷新：检测到 {len(devices)} 台设备'
+        except Exception as error:
+            result['error'] = f'ADB检测失败：{error}'
+        return result
+
+
 class AdbDeviceDisconnected(RuntimeError):
     """Raised when an ADB command reports that its selected device is missing."""
 
@@ -88,7 +432,12 @@ def _disconnect_adb_device(device):
 def _run_device_adb(thread_id, arguments, **kwargs):
     device = devices_tab[thread_id]
     command = [adb_path, '-s', device, *arguments]
-    result = subprocess.run(command, shell=False, capture_output=True, **kwargs)
+    try:
+        result = subprocess.run(command, shell=False, capture_output=True, **kwargs)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        adb_enable[thread_id] = False
+        devices_tab[thread_id] = None
+        raise AdbDeviceDisconnected(f'ADB命令执行失败，已断开连接：{error}')
     output = (result.stdout + result.stderr).decode('utf-8', errors='replace')
     if not _device_not_found(output, device):
         return result
@@ -120,7 +469,10 @@ class DeviceSelectionDialog(QDialog):
         self.setWindowTitle('选择安卓设备')
 
         self.device_list = QListWidget()
-        self.device_list.addItems(devices)
+        for device in devices:
+            item = QListWidgetItem(device)
+            item.setData(Qt.ItemDataRole.UserRole, device)
+            self.device_list.addItem(item)
         self.active_device_list = self.device_list
         self.device_list.itemClicked.connect(
             lambda _item: self._activate_device_list(self.device_list)
@@ -150,7 +502,10 @@ class DeviceSelectionDialog(QDialog):
         self.connect_port_button = QPushButton('连接端口')
         self.connect_port_button.clicked.connect(self._connect_port)
 
-        self.status_label = QLabel('选择设备，或输入新端口连接')
+        self.refresh_button = QPushButton('刷新设备')
+        self.refresh_button.clicked.connect(self._on_refresh_clicked)
+
+        self.status_label = QLabel('正在检测设备…')
         self.select_button = QPushButton('连接选中设备')
         self.select_button.clicked.connect(self._select_device)
         self.delete_saved_button = QPushButton('删除已保存设备')
@@ -167,7 +522,10 @@ class DeviceSelectionDialog(QDialog):
         button_layout.addWidget(cancel_button)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel('检测到的设备'))
+        detected_layout = QHBoxLayout()
+        detected_layout.addWidget(QLabel('检测到的设备'))
+        detected_layout.addWidget(self.refresh_button)
+        layout.addLayout(detected_layout)
         layout.addWidget(self.device_list)
         layout.addWidget(QLabel('以前连接过的设备'))
         layout.addWidget(self.saved_device_list)
@@ -175,6 +533,52 @@ class DeviceSelectionDialog(QDialog):
         layout.addLayout(port_layout)
         layout.addWidget(self.status_label)
         layout.addLayout(button_layout)
+
+        #加载层：后台扫描完成前覆盖设备列表
+        self.loading_overlay = _LoadingOverlay(self.device_list)
+        self.loading_overlay.setGeometry(self.device_list.rect())
+        self.loading_overlay.show()
+
+        #后台扫描线程：adb命令全部在子线程执行，UI不卡顿；弹窗打开期间
+        #每2秒自动刷新，新设备会自动出现
+        self.scan_worker = DeviceScanWorker(adb_path)
+        self.scan_worker.scan_result.connect(self._on_scan_result)
+        self.finished.connect(self._stop_scan_worker)
+        self.scan_worker.finished.connect(self.scan_worker.deleteLater)
+        self.scan_worker.start()
+
+    def _stop_scan_worker(self, *_args):
+        worker = getattr(self, 'scan_worker', None)
+        if worker is not None:
+            worker.stop()
+            #不长时间阻塞UI：线程会在当前扫描收尾后自行退出
+            worker.wait(100)
+
+    def _on_refresh_clicked(self):
+        """手动刷新：显示加载层并通知后台线程立即扫描。"""
+        self.loading_overlay.show()
+        self.loading_overlay.raise_()
+        self.scan_worker.request_refresh()
+
+    def _on_scan_result(self, result):
+        """后台扫描结果到达，去掉加载层、更新列表并保留当前选中项。"""
+        self.loading_overlay.hide()
+        if result.get('error'):
+            self.status_label.setText(result['error'])
+            return
+        current = self.device_list.currentItem()
+        current_id = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+        self.device_list.clear()
+        for device, text in result['devices']:
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, device)
+            self.device_list.addItem(item)
+        if current_id is not None:
+            for row in range(self.device_list.count()):
+                if self.device_list.item(row).data(Qt.ItemDataRole.UserRole) == current_id:
+                    self.device_list.setCurrentRow(row)
+                    break
+        self.status_label.setText(result['status'])
 
     def _activate_device_list(self, device_list):
         self.active_device_list = device_list
@@ -184,7 +588,7 @@ class DeviceSelectionDialog(QDialog):
         if item is None:
             self.status_label.setText('请先选择一个设备')
             return
-        device = item.text()
+        device = item.data(Qt.ItemDataRole.UserRole) or item.text()
         if self.active_device_list is self.saved_device_list:
             if not self._try_connect_device(device):
                 return
@@ -290,29 +694,15 @@ def startup(window):
             #无模拟器
             textBrowser.append('未找到ADB安装路径，尝试使用PATH启动ADB')
             adb_path='adb'
-            out=''
     else:
         adb_path='adb'
 
-    if len(adb_path)>0:
-        comm=[adb_path,'devices']
-        #textBrowser.append(comm)
-        try:
-            #out=subprocess.run(comm,capture_output=True,timeout=1)
-            out=subprocess.run(comm,shell=False,capture_output=True,check=False)
-            out=out.stdout.decode('utf-8', errors='replace')
-        except OSError:
-            textBrowser.append('ADB error')
-            out=''
-        textBrowser.append(out)
-    else:
-        out=''
-    devices = parse_adb_devices(out)
-
+    #立即弹出设备选择窗口：设备扫描由弹窗内的后台线程进行，
+    #扫描期间列表上显示加载层，不再阻塞弹窗打开
     dialog = DeviceSelectionDialog(
         window,
         adb_path,
-        devices,
+        [],
         saved_ports=window.saved_adb_ports,
         save_port=window.save_adb_port,
         delete_saved_port=window.delete_saved_adb_port,
@@ -334,18 +724,19 @@ def startup(window):
             window.tabWidget.setTabText(thread_id, f'设备{thread_id+1}：桌面版')
             pushButton_restart.setText('连接ADB')
             return
-        if not (isinstance(screen, int) and screen == -1):
-            w=screen.shape[0]
-            h=screen.shape[1]
-            textBrowser.append(f'使用设备：{device}')
-            window.tabWidget.setTabText(thread_id, f'设备{thread_id+1}：{device}')
-            pushButton_restart.setText('断开ADB')
-        else:
+        if screen is None or (isinstance(screen, int) and screen == -1):
             #截屏失败
             textBrowser.append('截屏失败，断开ADB')
             devices_tab[thread_id]=None
             adb_enable[thread_id]=False
             return
+        w=screen.shape[0]
+        h=screen.shape[1]
+        textBrowser.append(f'使用设备：{device}')
+        window.tabWidget.setTabText(
+            thread_id, f'设备{thread_id+1}：{device_display_name(adb_path, device)}'
+        )
+        pushButton_restart.setText('断开ADB')
         textBrowser.append(f'原始分辨率：{w}x{h}')
         if (w==640 and h==1136) or (h==640 and w==1136):
             textBrowser.append('无需修改分辨率')
@@ -416,38 +807,45 @@ def screenshot(thread_id):
     if adb_enable[thread_id]:
         if not devices_tab[thread_id]:
             return -1
-        #隐藏终端窗口
-        if sys.platform=='win32':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-            creationflags = subprocess.CREATE_NO_WINDOW
-            invisibledict = {
-                "startupinfo": startupinfo,
-                "creationflags": creationflags,
-                "start_new_session": True,
-            }
-            image_bytes = _run_device_adb(
-                thread_id, ["shell", "screencap", "-p"], **invisibledict
-            ).stdout
-        else:
-            image_bytes = _run_device_adb(
-                thread_id, ["shell", "screencap", "-p"]
-            ).stdout
-        image_array=numpy.frombuffer(image_bytes, numpy.uint8)
-        #sometime numpy returns empty
-        if image_array.size != 0:
-            screen=cv2.imdecode(image_array,cv2.IMREAD_COLOR)
-        else:
-            screen=None
-        if screen is None:
-            image_bytes = image_bytes.replace(b'\r\n', b'\n')
-            image_array=numpy.frombuffer(image_bytes, numpy.uint8)
-            if image_array.size == 0:
-                #截图失败
-                return -1
+        screen=None
+        #screencap偶发返回空数据，重试一次
+        for attempt in range(2):
+            #隐藏终端窗口
+            if sys.platform=='win32':
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = subprocess.SW_HIDE
+                creationflags = subprocess.CREATE_NO_WINDOW
+                invisibledict = {
+                    "startupinfo": startupinfo,
+                    "creationflags": creationflags,
+                    "start_new_session": True,
+                }
+                image_bytes = _run_device_adb(
+                    thread_id, ["shell", "screencap", "-p"], **invisibledict
+                ).stdout
             else:
-                screen = cv2.imdecode(image_array,cv2.IMREAD_COLOR)
+                image_bytes = _run_device_adb(
+                    thread_id, ["shell", "screencap", "-p"]
+                ).stdout
+            image_array=numpy.frombuffer(image_bytes, numpy.uint8)
+            #sometime numpy returns empty
+            if image_array.size != 0:
+                screen=cv2.imdecode(image_array,cv2.IMREAD_COLOR)
+            else:
+                screen=None
+            if screen is None:
+                image_bytes = image_bytes.replace(b'\r\n', b'\n')
+                image_array=numpy.frombuffer(image_bytes, numpy.uint8)
+                if image_array.size != 0:
+                    screen = cv2.imdecode(image_array,cv2.IMREAD_COLOR)
+            if screen is not None:
+                break
+            if attempt == 0:
+                time.sleep(0.3)
+        if screen is None:
+            #截图失败
+            return -1
     else:
         #桌面版截屏
         with mss.mss() as sct:

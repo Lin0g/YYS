@@ -1,5 +1,6 @@
 import sys,random,time
 import numpy as np
+import cv2
 from PyQt6.QtCore import QObject,pyqtSignal
 import action
 
@@ -28,10 +29,13 @@ class Worker(QObject):
         {'description':'11 厕纸抽卡','func_name':self.chouka,'count_default':'inf'},\
         {'description':'12 秘境召唤','func_name':self.mijing,'count_default':'inf'},\
         {'description':'13 妖气封印/秘闻','func_name':self.yaoqi,'count_default':10},\
-        {'description':'14 契灵boss（单刷）','func_name':self.qilingdanren,'count_default':200}]
+        {'description':'14 契灵boss（单刷）','func_name':self.qilingdanren,'count_default':200},\
+        {'description':'15 绘卷（探索+结界突破循环）','func_name':self.huijuan,'count_default':25,'loop_default':'inf'}]
         #功能序号
         self.index=index
         self.cishu_max=cishu_max
+        #功能15绘卷专用：循环轮数上限(探索N次+突破1次=1轮)。None=不限循环
+        self.hj_loop_max=None
         self.isRunning=False
         #读取文件
         self.imgs = action.load_imgs(self.game_name)
@@ -47,6 +51,24 @@ class Worker(QObject):
         #契灵之境标题与主界面有部分相似，单独提高阈值避免误判
         if 'qiling_zhijing' in self.imgs:
             self.imgs['qiling_zhijing'][1] = 0.93
+        #绘卷(15)模板：绘卷地图面板/入口/章节按钮区分度好，阈值0.90
+        for hj_name in ['hj_tansuo_entry', 'hj_tupo_entry', 'hj_map_panel',
+                        'hj_tupo_x', 'hj_chapter_tansuo', 'hj_quan0', 'hj_chapter28',
+                        'hj_panel_toggle', 'hj_quan0_d']:
+            if hj_name in self.imgs:
+                self.imgs[hj_name][1] = 0.90
+        #po=结界卡「破」角标：全破判定用，阈值0.82(不同卡位角标得分0.85~1.0)
+        if 'po' in self.imgs:
+            self.imgs['po'][1] = 0.82
+        #po_fail=结界卡「失败过」金色箭头绶带标：失败对手跳过用，
+        #实测失败槽位0.79~1.0(个别角度/遮挡帧仅0.79)，非失败槽位≤0.57，
+        #阈值0.75：覆盖0.79的弱帧又不误报(实测0.80会漏检导致把失败对手当新对手打)
+        if 'po_fail' in self.imgs:
+            self.imgs['po_fail'][1] = 0.75
+        #dianjijixu=「点击屏幕继续」：战败结算页的文字是暗色样式，实测仅0.945，
+        #阈值放宽到0.90(胜利结算/宝箱层正常帧0.98+，不会误命中)
+        if 'dianjijixu' in self.imgs:
+            self.imgs['dianjijixu'][1] = 0.90
 
     def execute_task(self, index, cishu_max):
         """Slot that receives the start signal with parameters"""
@@ -206,6 +228,386 @@ class Worker(QObject):
                     action.touch(xy,self.thread_id)
                     if self.sleep_fast(t): return
                     break
+
+
+    #结界突破(绘卷15专用副本：从功能1的tupo复制修改，不侵入功能1原逻辑)
+    def tupo_huijuan(self):
+        huijuan_mode = True   #本函数为绘卷专用副本，恒为True(保留变量以复用gate结构)
+        last_click=''
+        cishu = 0
+        refresh=0
+        liaotu=None
+        fb=0   #兜底交替计数：0点卡片，1点刷新，命中任何目标复位
+        last_attacked=None   #最近一次进攻的对手卡位中心，失败后换下一个用
+
+        def po_slots(fr):
+            """9宫格破角标/失败标槽位检测(3列x334/629/924, 3行y117/237/357)。
+            不用action.locate计数：其链式去重对网格布局跨行左跳会误滤。
+            破=红「破」角标(已击破)；失败标=金色箭头绶带(进攻失败过，跳过用)。
+            返回(slots列表9个True=已破, misses=未破且未失败的卡位中心,
+            fails=失败过的卡位中心)"""
+            res = cv2.matchTemplate(fr, self.imgs['po'][0], cv2.TM_CCOEFF_NORMED)
+            ys_, xs_ = np.where(res >= self.imgs['po'][1])
+            ms = []
+            for bx, by in zip(xs_.tolist(), ys_.tolist()):
+                if all(abs(bx-tx) > 45 or abs(by-ty) > 45 for tx, ty in ms):
+                    ms.append((bx, by))
+            has_fail = 'po_fail' in self.imgs
+            if has_fail:
+                fres = cv2.matchTemplate(fr, self.imgs['po_fail'][0], cv2.TM_CCOEFF_NORMED)
+                fys, fxs = np.where(fres >= self.imgs['po_fail'][1])
+                fm = []
+                for bx, by in zip(fxs.tolist(), fys.tolist()):
+                    if all(abs(bx-tx) > 45 or abs(by-ty) > 45 for tx, ty in fm):
+                        fm.append((bx, by))
+            slots = []
+            misses = []
+            fails = []
+            for sy in (117, 237, 357):
+                for sx in (334, 629, 924):
+                    hit = any(abs(x-sx) <= 45 and abs(y-sy) <= 45 for x, y in ms)
+                    slots.append(hit)
+                    if not hit:
+                        #角标在卡片右上角(基准左上334,117)，卡片中心≈(角标左上-79,+55)
+                        center = (sx - 79, sy + 55)
+                        if has_fail and any(abs(x-sx) <= 45 and abs(y-sy) <= 45 for x, y in fm):
+                            fails.append(center)
+                        else:
+                            misses.append(center)
+            return slots, misses, fails
+
+        def quanbuzu_now(fr):
+            """「结界挑战券不足」toast检测：亮卡片区上的深色横条。
+            横幅带入场动画(位置/笔画随动画变化)且显示窗口短(约1.5s)，
+            刚性模板不可靠(实测跨帧0.38)；改用区域暗像素计数：
+            有横幅~10000，无横幅~1300，阈值4000。
+            需同时确认右上X可见(仍在突破界面)：防止战斗加载等暗背景画面误报。
+            另需参照区(y420-460 parchment条)保持明亮：toast只压一条横幅，
+            其余画面仍是明亮的突破列表；而点进攻后的战斗转场幕布/进攻弹窗
+            会把全屏压暗(实测参照区暗像素：正常1461 vs 转场/弹窗29668+)，
+            用该条件排除转场帧误报(实测bug：券3/30点进攻后1秒被误判券为0)"""
+            if fr is None or not hasattr(fr, 'shape'):
+                return False
+            if len(action.locate(fr.copy(), self.imgs['hj_tupo_x'], 0)) == 0:
+                return False
+            sy = fr.shape[0] / 640.0
+            sx = fr.shape[1] / 1136.0
+            #参照区明亮检查：全屏被压暗(战斗转场/弹窗)时直接返回否
+            rg = cv2.cvtColor(fr[int(420*sy):int(460*sy), int(120*sx):int(980*sx)],
+                              cv2.COLOR_BGR2GRAY)
+            if int((rg < 100).sum()) > 10000:
+                return False
+            y1, y2, x1, x2 = int(170*sy), int(245*sy), int(380*sx), int(700*sx)
+            g = cv2.cvtColor(fr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            return int((g < 60).sum()) > 4000
+        while self.isRunning:   #直到取消，或者出错
+            screen=action.screenshot(self.thread_id)
+
+            #突破界面判定：「右上角X或刷新按钮任一可见」——刷新按钮倒计时样式
+            #(如"刷新01:49")与shuaxin模板不匹配。券零判定不用数字显示：
+            #10/30、20/30、30/30的第二位数字都是0，数字偏移校验会误判为0/30(实测1.000)，
+            #改用「结界挑战券不足」弹窗判定——点进攻后出现该弹窗即代表券已为0。
+            if huijuan_mode:
+                #结算层/道具详情卡(「点击屏幕继续」)最优先点掉：突破胜利后的奖励展示
+                #带勋章图标(jiangli满分1.0)会诱点出详情卡，且槽位检测会对着遮挡层盲点，
+                #必须在券/槽位判定之前处理，否则永远轮不到点继续
+                if 'dianjijixu' in self.imgs:
+                    dp = action.locate(screen.copy(), self.imgs['dianjijixu'], 0)
+                    if len(dp) > 0:
+                        self.message_output('检测到「点击屏幕继续」，优先点掉结算层')
+                        xy = action.cheat(dp[0], 80, 15)
+                        action.touch(xy, self.thread_id)
+                        if self.sleep_fast(0.8): return
+                        continue
+                hj_done = False
+                #进攻弹窗是否开着：必须先于券检测判断——弹窗会整体压暗背景，
+                #暗像素区在弹窗打开时高达~18000(阈值4000)，若在弹窗帧做券不足
+                #检测必然误报成券为0并直接关掉突破(实测bug：点开对手弹窗即被关闭)
+                tp_gate = (len(action.locate(screen.copy(), self.imgs['hj_tupo_x'], 0)) > 0 or
+                           len(action.locate(screen.copy(), self.imgs['shuaxin'], 0)) > 0)
+                popup_open = False
+                if tp_gate:
+                    popup_open = (len(action.locate(screen.copy(), self.imgs['jingong'], 0)) > 0 or
+                                  len(action.locate(screen.copy(), self.imgs['jingong2'], 0)) > 0 or
+                                  len(action.locate(screen.copy(), self.imgs['jingong3'], 0)) > 0)
+                #券零判定：检测「结界挑战券不足」toast(暗像素启发式，不用数字显示——
+                #10/30、20/30、30/30的第二位数字都是0，数字偏移校验会误判为0/30，实测1.000)。
+                #仅在进攻弹窗未打开时检测：点券为0的进攻后弹窗关闭、toast压在突破列表上，
+                #此时X可见+暗色横幅才是真信号；弹窗帧一律跳过
+                if (not popup_open) and quanbuzu_now(screen):
+                    self.message_output('出现「结界挑战券不足」：突破券已为0，关闭突破')
+                    hj_done = True
+                if not hj_done and tp_gate and (not popup_open) and 'po' in self.imgs:
+                    slots, misses, fails = po_slots(screen)
+                    n_broken = sum(slots)
+                    self.message_output('破角标槽位：%d/9，失败标对手%d个' % (n_broken, len(fails)))
+                    if n_broken >= 9:
+                        #真全破：留在界面等刷新换一批，每2s复查；
+                        #刷新按钮变无CD样式就主动点；超时才关闭回绘卷地图
+                        self.message_output('结界全破且券未归零：等刷新换一批(最多120秒)')
+                        deadline = time.time() + 120
+                        refreshed = False
+                        while self.isRunning and time.time() < deadline:
+                            if self.sleep_fast(2.0): return
+                            fr = action.screenshot(self.thread_id)
+                            if fr is None or not hasattr(fr, 'shape'):
+                                continue
+                            sl2, _, _ = po_slots(fr)
+                            if sum(sl2) < 9:
+                                self.message_output('对手已刷新，重新截屏进攻')
+                                refreshed = True
+                                break
+                            sp = action.locate(fr.copy(), self.imgs['shuaxin'], 0)
+                            if len(sp) > 0:
+                                sw = self.imgs['shuaxin'][0].shape[1]
+                                sh = self.imgs['shuaxin'][0].shape[0]
+                                xy = action.cheat(sp[0], sw, sh)
+                                action.touch(xy, self.thread_id)
+                        if refreshed:
+                            continue    #刷新完成，重新截屏走正常进攻流程
+                        self.message_output('等待刷新超时，关闭突破回绘卷地图')
+                        hj_done = True
+                    elif n_broken <= 8 and (len(misses) > 0 or len(fails) > 0):
+                        #还有未破结界(0/9=全新一批全部未破,1~8/9=部分已破)：
+                        #点未破卡进攻。结算层已由上方dianjijixu优先分支处理，
+                        #此处0/9即全新列表，直接开打
+                        #失败过(金色绶带标)的对手排到最后：优先打没失败过的，
+                        #避免进来就重复打已经失败过的对手；只剩失败过的才继续打
+                        if len(misses) > 0:
+                            pool = misses
+                        else:
+                            #破角标+失败标=9：未破的全是失败过的对手——
+                            #点「刷新」换一批新对手，不重复打打不过的(用户要求)。
+                            #刷新带确认弹窗(「刷新后攻破记录进度将重置」)，需点确定
+                            sp = action.locate(screen.copy(), self.imgs['shuaxin'], 0)
+                            if len(sp) > 0:
+                                self.message_output('破%d/9+失败标%d=9：点刷新换一批新对手'
+                                                    % (n_broken, len(fails)))
+                                sw = self.imgs['shuaxin'][0].shape[1]
+                                sh = self.imgs['shuaxin'][0].shape[0]
+                                xy = action.cheat(sp[0], sw, sh)
+                                action.touch(xy, self.thread_id)
+                                if self.sleep_fast(1.2): return
+                                #点确认弹窗的「确定」；无弹窗(直接刷新)则跳过
+                                fr = action.screenshot(self.thread_id)
+                                qp = action.locate(fr.copy(), self.imgs['queding'], 0) \
+                                    if fr is not None and hasattr(fr, 'shape') else []
+                                if len(qp) > 0:
+                                    qw = self.imgs['queding'][0].shape[1]
+                                    qh = self.imgs['queding'][0].shape[0]
+                                    xy = action.cheat(qp[0], qw, qh)
+                                    action.touch(xy, self.thread_id)
+                                    self.message_output('确认刷新(攻破记录进度重置)')
+                                    if self.sleep_fast(1.5): return
+                                continue    #刷新完成，重新截屏识别新一批
+                            #刷新按钮是CD/禁用样式(如「刷新02:48」，与shuaxin模板不匹配)：
+                            #破+失败=9又换不了对手，留在突破里没意义——直接关闭突破
+                            #回绘卷地图转探索(用户要求)
+                            self.message_output('破%d/9+失败标%d=9，刷新CD禁用：关闭突破回绘卷地图转探索'
+                                                % (n_broken, len(fails)))
+                            hj_done = True
+                        if not hj_done:
+                            #失败换下一个：排除刚进攻过的对手(last_attacked)，
+                            #跳到下一个未破结界；若唯一剩下的就是刚败的那个，也继续打
+                            target = None
+                            for m in pool:
+                                if last_attacked is None or \
+                                        abs(m[0]-last_attacked[0]) > 60 or abs(m[1]-last_attacked[1]) > 60:
+                                    target = m
+                                    break
+                            if target is None:
+                                target = pool[0]
+                                self.message_output('只剩刚败的对手未破，继续进攻')
+                            else:
+                                self.message_output('检测到未破结界，点击该对手进攻')
+                            last_attacked = target
+                            xy = action.cheat(target, 60, 30)
+                            action.touch(xy, self.thread_id)
+                            if self.sleep_fast(1.2): return
+                            continue    #重新截屏：弹窗出现后由奖励循环点进攻
+                if hj_done:
+                    #进攻弹窗可能开着：点右侧「个人」字样关弹窗(直接点X只关弹窗关不掉突破)
+                    gp = action.locate(screen.copy(), self.imgs['gerentupo'], 0)
+                    if len(gp) > 0:
+                        self.message_output('点「个人」字样关闭进攻弹窗')
+                        xy = action.cheat(gp[0], 25, 40)
+                        action.touch(xy, self.thread_id)
+                        if self.sleep_fast(0.8): return
+                    #点X最多3次(若弹窗未关掉第一次可能只关弹窗)，每次等X消失
+                    for _try in range(3):
+                        fr = action.screenshot(self.thread_id)
+                        if fr is None or not hasattr(fr, 'shape'):
+                            return
+                        xp = action.locate(fr, self.imgs['hj_tupo_x'], 0)
+                        if len(xp) == 0:
+                            break   #突破界面已关闭
+                        xy = action.cheat(xp[0], 60, 55)
+                        action.touch(xy, self.thread_id)
+                        if self.sleep_fast(0.8): return
+                    self._wait_tpl_gone('hj_tupo_x', 8)
+                    return
+
+            #寮突破判断
+            if liaotu==None:
+                want = self.imgs['liaotupo']
+                size = want[0].shape
+                h, w , ___ = size
+                pts = action.locate(screen,want,0)
+                if not len(pts) == 0:
+                    liaotu=True
+                    self.message_output('寮突破')
+
+                want = self.imgs['gerentupo']
+                size = want[0].shape
+                h, w , ___ = size
+                pts = action.locate(screen,want,0)
+                if not len(pts) == 0:
+                    liaotu=False
+                    self.message_output('个人突破')
+
+            #避免寮突失败次数太多
+            if liaotu:
+                want = self.imgs['tuposhibai']
+                size = want[0].shape
+                h, w , ___ = size
+                pts = action.locate(screen,want,0)
+                if len(pts) >= 4:
+                    self.message_output('寮突破失败次数：'+str(len(pts)))
+                    self.message_output('向上滑')
+                    action.swipe(pts[len(pts)-1],self.thread_id,0,-100)
+                    self.sleep_fast(2)
+                    continue
+
+            #奖励
+            #dianjijixu放最前：3/6/9宝箱/胜利结算都带「点击屏幕继续」，
+            #jiangli等奖励图标在这些画面上得分1.0，必须先点继续否则死循环查奖励属性
+            matched=False
+            for i in ['dianjijixu','jujue','queding',\
+                      'tuposhangxian','shibai','ying','jiangli','jixu',\
+                      'jingong','jingong2','jingong3',\
+                      'lingxunzhang','lingxunzhang2','lingxunzhang4',\
+                      'shuaxin','zhunbei']:
+                #跳过刷新按钮：否则每帧命中狂点刷新6次即退出，
+                #永远轮不到点对手进攻；绘卷靠券不足弹窗退出，无需刷新对手
+                if i == 'shuaxin':
+                    continue
+                want=self.imgs[i]
+                size = want[0].shape
+                h, w , ___ = size
+                target=screen
+                pts=action.locate(target,want,0)
+                if not len(pts)==0:
+                    matched=True
+                    fb=0   #命中目标即复位交替计数
+                    #进攻CD：不干等60秒，直接回绘卷地图转探索
+                    if i == 'tuposhangxian':
+                        self.message_output('绘卷模式：突破进攻CD，返回绘卷地图转探索')
+                        return
+                    if last_click==i:
+                        refresh=refresh+1
+                    else:
+                        refresh=0
+                    last_click=i
+                    if refresh>6:
+                        self.message_output('重复次数上限')
+                        return
+
+                    t = random.randint(50,100) / 100
+                    if i == 'shibai' and refresh==0:
+                        if cishu>0:
+                            cishu = cishu - 1
+                        self.message_output('进攻总次数：'+str(cishu))
+                        t = random.randint(50,100) / 100
+                    elif 'jingong' in i:
+                        if refresh==0:
+                            cishu=cishu+1
+                        self.message_output('进攻总次数：'+str(cishu))
+                        t = random.randint(500,800) / 100
+                    elif 'lingxunzhang' in i:
+                        t = random.randint(100,200) / 100
+                    self.message_output(i)
+                    #绘卷模式：突破靠券不足弹窗退出，不受cishu_max限制
+                    xy = action.cheat(pts[0], w, h-10 )
+                    action.touch(xy,self.thread_id)
+                    #券零关键检测：点「进攻」后1.0秒内判断(弹窗帧toast暗像素无法与
+                    #弹窗本身的压暗区分，参照区条件又会挡掉弹窗帧真信号，实测漏检)。
+                    #改用双判据：
+                    #A. 进攻弹窗仍开着=进攻未生效——券>0时点进攻弹窗立即关闭进战斗，
+                    #   券=0时点进攻弹窗保持不动(toast弹在弹窗上方，实测狂点进攻)
+                    #B. toast压在突破列表上(弹窗已关时quanbuzu_now可检)
+                    if 'jingong' in i:
+                        if self.sleep_fast(1.0): return
+                        fr = action.screenshot(self.thread_id)
+                        quans = False
+                        if fr is not None and hasattr(fr, 'shape'):
+                            if (len(action.locate(fr.copy(), self.imgs['jingong'], 0)) > 0 or
+                                    len(action.locate(fr.copy(), self.imgs['jingong2'], 0)) > 0 or
+                                    len(action.locate(fr.copy(), self.imgs['jingong3'], 0)) > 0):
+                                quans = True
+                            elif quanbuzu_now(fr):
+                                quans = True
+                        if quans:
+                            self.message_output('进攻未生效(结界挑战券不足)：突破券已为0，关闭突破')
+                            #进攻弹窗开着：先点「个人」字样关弹窗，再点X关突破
+                            gp = action.locate(screen.copy(), self.imgs['gerentupo'], 0)
+                            if len(gp) > 0:
+                                self.message_output('点「个人」字样关闭进攻弹窗')
+                                xy = action.cheat(gp[0], 25, 40)
+                                action.touch(xy, self.thread_id)
+                                if self.sleep_fast(0.8): return
+                            for _try in range(3):
+                                fr = action.screenshot(self.thread_id)
+                                if fr is None or not hasattr(fr, 'shape'):
+                                    return
+                                xp = action.locate(fr, self.imgs['hj_tupo_x'], 0)
+                                if len(xp) == 0:
+                                    break   #突破界面已关闭
+                                xy = action.cheat(xp[0], 60, 55)
+                                action.touch(xy, self.thread_id)
+                                if self.sleep_fast(0.8): return
+                            self._wait_tpl_gone('hj_tupo_x', 8)
+                            return
+                        if self.sleep_fast(max(t-1.0, 0.3)): return
+                        break
+                    if self.sleep_fast(t): return
+                    break
+
+            #兜底：突破列表无任何可点目标(无勋章/无进攻弹窗)时交替处理：
+            #先点第一张对手卡片(9宫格固定布局)弹进攻按钮；若下一帧仍无可点目标
+            #(卡片弹出的是资料页/社交菜单，说明这批对手已破/不可攻)，则点「刷新」
+            #按钮换一批——刷新没有进攻倒计时样式，随时可点。命中任何目标即复位计数。
+            if not matched:
+                #X不可见=不在突破列表(战斗进行中/结算遮挡)：此时点卡位坐标会
+                #点在战斗画面上且无意义，还不该累计fb计数(实测战斗约70秒，
+                #盲点10次提前退出导致整轮突破中断)——纯等待战斗结束
+                if len(action.locate(screen.copy(), self.imgs['hj_tupo_x'], 0)) == 0:
+                    if self.sleep_fast(2.0): return
+                    continue
+                if fb > 10:
+                    self.message_output('突破列表兜底交替10次仍无目标，退出')
+                    return
+                if fb % 2 == 0:
+                    sx = screen.shape[1] / 1136
+                    sy = screen.shape[0] / 640
+                    self.message_output('无可点目标，点第一个对手')
+                    tgt = (int(260*sx), int(180*sy))
+                    last_attacked = tgt
+                    xy = action.cheat(tgt, 100, 60)
+                    action.touch(xy, self.thread_id)
+                    if self.sleep_fast(1.5): return
+                else:
+                    fresh = action.screenshot(self.thread_id)
+                    sw = self.imgs['shuaxin'][0].shape[1]
+                    sh = self.imgs['shuaxin'][0].shape[0]
+                    sp = action.locate(fresh, self.imgs['shuaxin'], 0) if fresh is not None and hasattr(fresh, 'shape') else []
+                    if len(sp) > 0:
+                        self.message_output('对手不可攻，点刷新按钮换一批')
+                        xy = action.cheat(sp[0], sw, sh)
+                        action.touch(xy, self.thread_id)
+                    else:
+                        self.message_output('刷新按钮不在屏幕，跳过本次')
+                fb = fb + 1
+                if self.sleep_fast(2.0): return
 
     ########################################################
     #御魂司机
@@ -629,7 +1031,10 @@ class Worker(QObject):
                 
     ########################################################
     #探索单人
-    def gouliang3(self):
+    def gouliang3(self, count_limit=None):
+        #count_limit: 显式次数上限。默认 None 时沿用 self.cishu_max(功能7原行为不变)；
+        #绘卷(15)调用时显式传 25，避免用全局标志侵入本函数。
+        limit = count_limit if count_limit is not None else self.cishu_max
         last_click=''
         cishu=0
         refresh=0
@@ -880,7 +1285,7 @@ class Worker(QObject):
                     #self.message_output('重复次数：',refresh)
                     if refresh==0 and i=='tansuo':
                         cishu=cishu+1
-                        self.message_output('探索次数：'+str(cishu)+'/'+str(self.cishu_max))
+                        self.message_output('探索次数：'+str(cishu)+'/'+str(limit))
                         boss_done=False
                         boss_done_time=None
                         baoxiang_seen=False
@@ -888,8 +1293,11 @@ class Worker(QObject):
                         baoxiang_first=None
                         right_count=0
                         walk_dir='right'
-                    if refresh>6 or cishu>self.cishu_max:
-                        self.message_output('进攻次数上限')
+                    #次数上限：功能7默认保持原判据(cishu>limit)行为不变；
+                    #绘卷(显式传count_limit)用 cishu>=limit，跑满即return回huijuan主控
+                    reached = (cishu >= limit) if (count_limit is not None) else (cishu > limit)
+                    if refresh>6 or reached:
+                        self.message_output('探索次数上限(%d/%d)' % (cishu, limit))
                         return
                     self.message_output(i)
                     xy = action.cheat(pts[0], w, h )
@@ -1571,3 +1979,275 @@ class Worker(QObject):
             #---- 未匹配到任何已知界面：可能是战斗动画/加载中，等待 ----
             if self.sleep_fast(0.2):
                 return
+
+    ########################################################
+    #绘卷(15, k28)：绘卷主地图为枢纽，探索单刷25次 ↔ 结界突破 循环
+    #流程：绘卷地图→妖气探索→章节界面→探索25次→回地图→结界突破→券尽回地图→循环
+    def huijuan(self):
+        #绘卷(15,k28)独立功能：绘卷主地图为枢纽，探索单刷 ↔ 结界突破 交替循环。
+        #不依赖14点，也不通过全局标志改写其它功能；只用显式参数复用子流程。
+        #次数含义：GUI「次数」框=每轮探索次数；「循环」框=探索N次+突破1次的循环轮数(inf=不限)。
+        #突破次数不在此控制，靠突破券归零/CD自然结束当轮。
+        TANSUO_COUNT = self.cishu_max if (self.cishu_max and self.cishu_max != float('inf')) else 25
+        loop_max = self.hj_loop_max if self.hj_loop_max else float('inf')
+        CLICK_WAIT  = 0.25         #点击后的基础防抖(事件驱动会覆盖长等待)
+        self.message_output('绘卷启动：每轮探索%d次 ↔ 突破1次，循环上限%s' % (TANSUO_COUNT, ('%d' % loop_max) if loop_max != float('inf') else '不限'))
+        next_mode = 'tansuo'       #首轮先探索；改成'tupo'则从突破开始
+        cycle_done = 0             #已完成循环轮数
+
+        def touch_pt(pt, w=20, h=20):
+            xy = action.cheat(pt, w, h)   #范围内随机落点，非固定点
+            action.touch(xy, self.thread_id)
+
+        def appear(name, timeout=12):
+            """事件驱动：等目标界面出现。返回True=出现,False=中断/超时"""
+            want = self.imgs[name]
+            deadline = time.time() + timeout
+            while self.isRunning and time.time() < deadline:
+                if len(action.locate(action.screenshot(self.thread_id), want, 0)) > 0:
+                    return True
+                if self.sleep_fast(0.15): return False
+            self.message_output('等待界面[%s]出现超时' % name)
+            return False
+
+        def at_map(screen):
+            """判据：绘卷主地图枢纽。用底部「妖气探索+结界突破」两个入口同时命中判定，
+            比右侧章节面板(hj_map_panel会随滚动变化,匹配仅0.78)稳定得多。"""
+            return (len(action.locate(screen, self.imgs['hj_tansuo_entry'], 0)) > 0 and
+                    len(action.locate(screen, self.imgs['hj_tupo_entry'], 0)) > 0)
+
+        def wait_map(max_sec):
+            """事件驱动：等待绘卷地图出现。出现=True,中断/超时=False"""
+            deadline = time.time() + max_sec
+            while self.isRunning and time.time() < deadline:
+                if at_map(action.screenshot(self.thread_id)):
+                    return True
+                if self.sleep_fast(0.2): return False
+            return False
+
+        def back_to_map(max_wait=25):
+            """从任意子流程结束界面归位到绘卷主地图。返回True=成功,False=中断/失败。
+            核心：每点一次返回就事件驱动等地图出现，绝不在过渡态重复点击，
+            避免 tuichu2(左上角返回)被反复点导致一路退出到庭院。"""
+            deadline = time.time() + max_wait
+            while self.isRunning and time.time() < deadline:
+                screen = action.screenshot(self.thread_id)
+                #已到绘卷主地图(底部两个入口)
+                if at_map(screen):
+                    return True
+
+                #胜利结算层(点击屏幕继续)：不点掉会挡住X/刷新的点击
+                if 'dianjijixu' in self.imgs:
+                    dp = action.locate(screen, self.imgs['dianjijixu'], 0)
+                    if len(dp) > 0:
+                        self.message_output('有结算界面未关闭，点击屏幕继续')
+                        touch_pt(dp[0], 80, 20)
+                        if self.sleep_fast(0.8): return False
+                        continue
+
+                #退出探索确认弹窗(确认退出探索吗？)：残留章节探索地图时的归位路径
+                if 'tuichu_confirm' in self.imgs:
+                    tc = action.locate(screen, self.imgs['tuichu_confirm'], 0)
+                    if len(tc) > 0:
+                        self.message_output('退出探索确认弹窗，点确认')
+                        sx = screen.shape[1] / 1136
+                        sy = screen.shape[0] / 640
+                        touch_pt((int(665*sx), int(340*sy)), 30, 15)
+                        if self.sleep_fast(1.5): return False
+                        continue
+
+                #章节详情界面(第二十八章"少女与面具"，右下组队/探索)：
+                #实测探索结束/退出章节后游戏就停在这个界面
+                if len(action.locate(screen, self.imgs['hj_chapter_tansuo'], 0)) > 0:
+                    if next_mode == 'tansuo':
+                        #主循环步骤2a支持「已在章节界面」直接点探索进入，直接当归位成功
+                        self.message_output('在章节详情界面，直接进入探索流程')
+                        return True
+                    #需要大地图(进突破)：点左上返回箭头，实测正常回大地图
+                    self.message_output('在章节详情界面，点返回箭头回大地图')
+                    sx = screen.shape[1] / 1136
+                    sy = screen.shape[0] / 640
+                    touch_pt((int(30*sx), int(27*sy)), 8, 8)
+                    if wait_map(6): return True
+                    #若意外退到庭院，下一轮由庭院分支点探索灯笼自愈
+                    continue
+
+                #突破界面：点右上角X，然后等地图出现
+                #注意：进攻弹窗打开时刷新按钮被遮挡(shuaxin匹配不到)，但右上角X仍可见；
+                #此时先点左侧空白处关掉弹窗，下一轮循环再走正常X返回，避免卡「无已知返回路径」
+                xv = action.locate(screen, self.imgs['hj_tupo_x'], 0)
+                if len(action.locate(screen, self.imgs['shuaxin'], 0)) > 0:
+                    self.message_output('在突破界面，点X返回绘卷地图')
+                    if len(xv) > 0:
+                        touch_pt(xv[0], 60, 55)
+                    else:
+                        sx = screen.shape[1] / 1136
+                        sy = screen.shape[0] / 640
+                        touch_pt((int(1060*sx), int(122*sy)), 10, 10)
+                    #先等突破界面真正消失，杜绝过渡态二次点击(会误触地图上的收起章节按钮)
+                    self._wait_tpl_gone('shuaxin', 8)
+                    if wait_map(6): return True
+                    continue
+                if len(xv) > 0:
+                    sx = screen.shape[1] / 1136
+                    sy = screen.shape[0] / 640
+                    self.message_output('突破界面被进攻弹窗遮挡，点「个人」字样关弹窗')
+                    gp = action.locate(screen, self.imgs['gerentupo'], 0)
+                    if len(gp) > 0:
+                        touch_pt(gp[0], 25, 40)
+                    else:
+                        touch_pt((int(1090*sx), int(270*sy)), 20, 40)
+                    if self.sleep_fast(1.2): return False
+                    continue
+
+                #庭院：点中间漂浮的「探索」纸灯笼回到探索大地图(绘卷地图)，
+                #给「从章节详情误退到庭院」等意外状态一条自愈路径
+                if 'tingyuantansuo' in self.imgs:
+                    tp = action.locate(screen, self.imgs['tingyuantansuo'], 0)
+                    if len(tp) > 0:
+                        self.message_output('在庭院，点探索灯笼回绘卷地图')
+                        touch_pt(tp[0], 30, 40)
+                        if wait_map(8): return True
+                        continue
+
+                #庭院/其它已知外围界面：绘卷入口在庭院右侧「活动」里，
+                #这里不盲目点tuichu(会继续往外退)，而是等待或提示人工归位
+                self.message_output('归位：当前界面无已知返回路径，等待中(请在绘卷地图)')
+                if self.sleep_fast(1.0): return False
+            self.message_output('归位绘卷地图超时')
+            return False
+
+        MAX_RETRY = 3   #单步界面等待失败后的最大重试次数，防偶发加载慢导致整脚本中止
+        rounds = 0
+        while self.isRunning:
+            rounds += 1
+            #---- 0. 残留突破界面(中断/上次券未尽)→继续突破而不是退出去 ----
+            #进攻弹窗遮挡刷新按钮时shuaxin匹配不到，但hj_tupo_x(右上角X)仍可见；
+            #tupo内部会点弹窗上的进攻继续打，券归零自动点X回图
+            rs = action.screenshot(self.thread_id)
+            if rs is not None and hasattr(rs, 'shape') and (
+                    len(action.locate(rs, self.imgs['hj_tupo_x'], 0)) > 0 or
+                    len(action.locate(rs, self.imgs['shuaxin'], 0)) > 0):
+                self.message_output('检测到仍在突破界面，继续进攻(券归零自动返回)')
+                self.tupo_huijuan()
+                if not self.isRunning: break
+                rs2 = action.screenshot(self.thread_id)
+                if rs2 is not None and hasattr(rs2, 'shape') and \
+                        len(action.locate(rs2, self.imgs['shuaxin'], 0)) == 0:
+                    continue    #突破界面已退出(回到地图)，正常走归位
+                #仍在突破界面说明tupo兜底失败，本次放弃继续突破，交给归位点X重置
+                self.message_output('继续突破未能推进，转归位退出重置')
+
+            #---- 1. 归位到绘卷主地图 ----
+            if not back_to_map():
+                break
+
+            if next_mode == 'tansuo':
+                #---- 2a. 绘卷地图→点右侧面板「第二十八章」文字，进章节界面 ----
+                #注意：必须点章节面板的第二十八章(底部「妖气探索」入口是妖气副本菜单，不是章节界面)
+                chapter_ok = False
+                for attempt in range(MAX_RETRY):
+                    screen = action.screenshot(self.thread_id)
+                    sx = screen.shape[1] / 1136
+                    sy = screen.shape[0] / 640
+                    #若已经在章节界面(上次进入成功)，直接用
+                    if len(action.locate(screen, self.imgs['hj_chapter_tansuo'], 0)) > 0:
+                        chapter_ok = True
+                        break
+                    self.message_output('进入探索：点第二十八章(第%d次)' % (attempt+1))
+                    cp28 = action.locate(screen, self.imgs['hj_chapter28'], 0)
+                    if len(cp28) > 0:
+                        #文字模板34x113，点中心偏下，cheat随机偏移
+                        touch_pt((cp28[0][0]+56, cp28[0][1]+17), 60, 20)
+                    else:
+                        #面板可能被收起(此前过度点击X导致)：先点右缘「展开章节」按钮恢复
+                        tg = action.locate(screen, self.imgs['hj_panel_toggle'], 0)
+                        if len(tg) > 0:
+                            self.message_output('章节面板被收起，点展开按钮恢复')
+                            touch_pt(tg[0], 20, 20)
+                            if not appear('hj_chapter28', 6):
+                                self.message_output('展开后面板仍未出现，重试')
+                            continue    #重新截屏，下一轮尝试点第二十八章
+                        #兜底：面板第二十八章文字基准位置
+                        touch_pt((int(1000*sx), int(415*sy)), 60, 20)
+                    if appear('hj_chapter_tansuo', 15):
+                        chapter_ok = True
+                        break
+                    self.message_output('未等到章节界面，重新归位重试')
+                    if not back_to_map(): break
+                if not chapter_ok:
+                    self.message_output('进入探索失败(%d次)，跳过本轮' % MAX_RETRY)
+                    next_mode = 'tupo'
+                    continue
+                if self.sleep_fast(CLICK_WAIT): break
+
+                #---- 2b. 章节界面→点右下「探索」菱形按钮，等界面消失 ----
+                sc = action.screenshot(self.thread_id)
+                cp = action.locate(sc, self.imgs['hj_chapter_tansuo'], 0)
+                if len(cp) > 0:
+                    self.message_output('章节界面：点探索开始')
+                    w = self.imgs['hj_chapter_tansuo'][0].shape[1]
+                    h = self.imgs['hj_chapter_tansuo'][0].shape[0]
+                    touch_pt(cp[0], w, h)
+                    #等章节界面消失，确认已进入探索地图
+                    if not self._wait_tpl_gone('hj_chapter_tansuo', 12):
+                        self.message_output('章节界面未消失，重新归位')
+                        continue
+                else:
+                    self.message_output('未找到章节探索按钮，等待子流程自适应')
+
+                #---- 2c. 探索单刷N次(显式传次数，不侵入全局) ----
+                self.message_output('开始探索单刷%d次' % TANSUO_COUNT)
+                self.gouliang3(count_limit=TANSUO_COUNT)
+                if not self.isRunning: break
+                next_mode = 'tupo'
+
+            else:
+                #---- 3a. 绘卷地图→点「结界突破」入口，等突破界面出现 ----
+                tupo_ok = False
+                for attempt in range(MAX_RETRY):
+                    screen = action.screenshot(self.thread_id)
+                    sx = screen.shape[1] / 1136
+                    sy = screen.shape[0] / 640
+                    self.message_output('进入结界突破：点突破入口(第%d次)' % (attempt+1))
+                    ep = action.locate(screen, self.imgs['hj_tupo_entry'], 0)
+                    if len(ep) > 0:
+                        touch_pt(ep[0], 50, 40)
+                    else:
+                        touch_pt((int(340*sx), int(590*sy)), 30, 20)
+                    if appear('shuaxin', 15):
+                        tupo_ok = True
+                        break
+                    self.message_output('未等到突破界面，重新归位重试')
+                    if not back_to_map(): break
+                if not tupo_ok:
+                    self.message_output('进入突破失败(%d次)，跳过本轮' % MAX_RETRY)
+                    next_mode = 'tansuo'
+                    continue
+                if self.sleep_fast(CLICK_WAIT): break
+
+                #---- 3b. 结界突破(显式绘卷模式，券尽/CD自动点X回地图) ----
+                self.message_output('开始结界突破')
+                self.tupo_huijuan()
+                if not self.isRunning: break
+                next_mode = 'tansuo'
+
+                #---- 3c. 循环计次：探索N次+突破1次=1轮，达到上限即结束 ----
+                cycle_done += 1
+                loop_str = ('%d' % loop_max) if loop_max != float('inf') else '不限'
+                self.message_output('完成第%d轮循环(探索%d次+突破1次)，上限%s' % (cycle_done, TANSUO_COUNT, loop_str))
+                if cycle_done >= loop_max:
+                    self.message_output('绘卷循环次数上限(%d轮)，功能结束' % loop_max)
+                    break
+
+        self.message_output('绘卷循环结束')
+
+    def _wait_tpl_gone(self, name, timeout=10):
+        """通用事件驱动等待：目标模板从当前画面消失。中断/超时返回False"""
+        want = self.imgs[name]
+        deadline = time.time() + timeout
+        while self.isRunning and time.time() < deadline:
+            if len(action.locate(action.screenshot(self.thread_id), want, 0)) == 0:
+                return True
+            if self.sleep_fast(0.15): return False
+        return False

@@ -77,6 +77,9 @@ class MainWindow(QMainWindow):
             self.tab[i].lineEdit.returnPressed.connect(
                 lambda thread_id=i: self.start_stop(thread_id)
             )
+            #循环输入框(仅功能15绘卷使用)，默认隐藏
+            self.tab[i].lineEdit_loop.setVisible(False)
+            self.tab[i].label_loop.setVisible(False)
             #self.tab[i].textBrowser.textChanged.connect(lambda thread_id=i: self.text_changed(thread_id))
             self.tab[i].textBrowser.textChanged.connect(partial(self.text_changed, thread_id=i))
             
@@ -149,17 +152,25 @@ class MainWindow(QMainWindow):
     #选择脚本同时设置默认次数
     def click_list(self,thread_id):
         lineEdit=self.tab[thread_id].lineEdit
+        lineEdit_loop=self.tab[thread_id].lineEdit_loop
+        label_loop=self.tab[thread_id].label_loop
         listWidget=self.tab[thread_id].listWidget
         #current list index
         index=listWidget.currentRow()
         #Get function list from dummy worker (already created)
         if self.workers[thread_id] is None:
             dummy = game.Worker(thread_id)
-            default_count = str(dummy.func[index]['count_default'])
+            item = dummy.func[index]
         else:
-            default_count = str(self.workers[thread_id].func[index]['count_default'])
+            item = self.workers[thread_id].func[index]
         #设置默认次数
-        lineEdit.setText(default_count)
+        lineEdit.setText(str(item['count_default']))
+        #仅注册了loop_default的功能(目前只有15绘卷)显示循环输入框
+        has_loop='loop_default' in item
+        lineEdit_loop.setVisible(has_loop)
+        label_loop.setVisible(has_loop)
+        if has_loop:
+            lineEdit_loop.setText(str(item['loop_default']))
     #自动显示最新日志
     def text_changed(self,thread_id):
         #current tab
@@ -174,6 +185,7 @@ class MainWindow(QMainWindow):
         textBrowser=self.tab[thread_id].textBrowser
         listWidget=self.tab[thread_id].listWidget
         lineEdit=self.tab[thread_id].lineEdit
+        lineEdit_loop=self.tab[thread_id].lineEdit_loop
         pushButton_start=self.tab[thread_id].pushButton_start
         pushButton_restart=self.tab[thread_id].pushButton_restart
         if self.threads[thread_id] and self.isRunning[thread_id]:
@@ -193,11 +205,16 @@ class MainWindow(QMainWindow):
             #已选择脚本，开始运行
             textBrowser.append(listWidget.currentItem().text())
             index=listWidget.currentRow()
-            #设置次数
-            if not lineEdit.text() == 'inf':
+            #设置次数(普通整数或inf)
+            raw=lineEdit.text().strip().lower()
+            if raw=='inf':
+                mutex.lock()  # Acquire the lock
+                cishu_max=float('inf')
+                mutex.unlock()  # Release the lock
+            else:
                 try:
                     mutex.lock()  # Acquire the lock
-                    cishu_max=int(lineEdit.text())
+                    cishu_max=int(raw)
                     mutex.unlock()  # Release the lock
                     if cishu_max<1 or cishu_max>9999:
                         raise Exception('数字超出范围（1-9999）')
@@ -209,10 +226,25 @@ class MainWindow(QMainWindow):
                     textBrowser.append(f'数字超出范围（1-9999）: {e}')
                     pushButton_start.setText('开始')
                     return
-            else:
-                mutex.lock()  # Acquire the lock
-                cishu_max=float('inf')
-                mutex.unlock()  # Release the lock
+            #循环次数(仅功能15绘卷的循环输入框，inf=不限循环)
+            loop_max=None
+            if lineEdit_loop.isVisible():
+                lt=lineEdit_loop.text().strip().lower()
+                if lt!='inf':
+                    try:
+                        mutex.lock()  # Acquire the lock
+                        loop_max=int(lt)
+                        mutex.unlock()  # Release the lock
+                        if loop_max<1 or loop_max>9999:
+                            raise Exception('数字超出范围（1-9999）')
+                    except ValueError:
+                        textBrowser.append('循环次数请输入数字或inf')
+                        pushButton_start.setText('开始')
+                        return
+                    except Exception as e:
+                        textBrowser.append(f'循环次数超出范围（1-9999）: {e}')
+                        pushButton_start.setText('开始')
+                        return
 
             if index==0:
                 #debug has to be on main thread
@@ -231,6 +263,8 @@ class MainWindow(QMainWindow):
                 self.t_start[thread_id]=time.time()
                 self.isRunning[thread_id]=True
                 self.workers[thread_id].isRunning=True
+                #功能15绘卷：循环轮数上限(None=不限)
+                self.workers[thread_id].hj_loop_max=loop_max
                 pushButton_start.setText('停止')
                 pushButton_restart.setEnabled(False)
                 self.workers[thread_id].start_task.emit(index, cishu_max)
@@ -349,6 +383,18 @@ def delete_saved_adb_port(config_path, port):
 
 
 if __name__ == '__main__':
+    #全局异常钩子：任何未捕获异常写入error.log，避免程序无声崩溃
+    def _crash_log(exc_type, exc_value, exc_tb):
+        tb = ''.join(__import__('traceback').format_exception(exc_type, exc_value, exc_tb))
+        print(tb)
+        try:
+            log_path = resource_path('error.log') if getattr(sys, 'frozen', False) else os.path.join(os.path.abspath(os.path.dirname(__file__)), 'error.log')
+            with open(log_path, 'a', encoding='utf-8') as f:
+                f.write(datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S') + '\n' + tb + '\n')
+        except Exception:
+            pass
+    sys.excepthook = _crash_log
+
     # 初始化设置
     # Try multiple locations for config.ini: current working dir, bundled resources, script dir
     candidates = [os.path.join(os.getcwd(), 'config.ini'), resource_path('config.ini'), os.path.join(os.path.abspath(os.path.dirname(__file__)), 'config.ini')]

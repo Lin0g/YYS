@@ -42,7 +42,30 @@
      <rect>
       <x>50</x>
       <y>340</y>
-      <width>113</width>
+      <width>100</width>
+      <height>21</height>
+     </rect>
+    </property>
+   </widget>
+   <widget class="QLabel" name="label_loop">
+    <property name="geometry">
+     <rect>
+      <x>158</x>
+      <y>340</y>
+      <width>31</width>
+      <height>16</height>
+     </rect>
+    </property>
+    <property name="text">
+     <string>循环</string>
+    </property>
+   </widget>
+   <widget class="QLineEdit" name="lineEdit_loop">
+    <property name="geometry">
+     <rect>
+      <x>190</x>
+      <y>340</y>
+      <width>86</width>
       <height>21</height>
      </rect>
     </property>
