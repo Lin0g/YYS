@@ -7,7 +7,7 @@
     <x>0</x>
     <y>0</y>
     <width>692</width>
-    <height>454</height>
+    <height>478</height>
    </rect>
   </property>
   <property name="windowTitle">
@@ -70,11 +70,57 @@
      </rect>
     </property>
    </widget>
+   <widget class="QLabel" name="label_liudao">
+    <property name="geometry">
+     <rect>
+      <x>20</x>
+      <y>368</y>
+      <width>31</width>
+      <height>16</height>
+     </rect>
+    </property>
+    <property name="text">
+     <string>副本</string>
+    </property>
+   </widget>
+   <widget class="QComboBox" name="comboBox_liudao">
+    <property name="geometry">
+     <rect>
+      <x>50</x>
+      <y>366</y>
+      <width>100</width>
+      <height>22</height>
+     </rect>
+    </property>
+   </widget>
+   <widget class="QLabel" name="label_shishen">
+    <property name="geometry">
+     <rect>
+      <x>158</x>
+      <y>368</y>
+      <width>31</width>
+      <height>16</height>
+     </rect>
+    </property>
+    <property name="text">
+     <string>式神</string>
+    </property>
+   </widget>
+   <widget class="QComboBox" name="comboBox_shishen">
+    <property name="geometry">
+     <rect>
+      <x>190</x>
+      <y>366</y>
+      <width>100</width>
+      <height>22</height>
+     </rect>
+    </property>
+   </widget>
    <widget class="QPushButton" name="pushButton_start">
     <property name="geometry">
      <rect>
       <x>550</x>
-      <y>380</y>
+      <y>400</y>
       <width>113</width>
       <height>32</height>
      </rect>
@@ -110,7 +156,7 @@
     <property name="geometry">
      <rect>
       <x>310</x>
-      <y>380</y>
+      <y>400</y>
       <width>113</width>
       <height>32</height>
      </rect>
@@ -123,7 +169,7 @@
     <property name="geometry">
      <rect>
       <x>430</x>
-      <y>380</y>
+      <y>400</y>
       <width>113</width>
       <height>32</height>
      </rect>
@@ -136,7 +182,7 @@
     <property name="geometry">
      <rect>
       <x>20</x>
-      <y>380</y>
+      <y>400</y>
       <width>113</width>
       <height>32</height>
      </rect>

@@ -54,53 +54,159 @@ class MainWindow(QMainWindow):
         self.saved_adb_ports=saved_adb_ports
         self.adb_config_path=adb_config_path
         self.nthread=nthread
-        self.tab=[None]*self.nthread
+        self.tab=[]
         self.tabWidget = QTabWidget()
-        self.workers = [None]*self.nthread  # Lazy init - create on worker thread
-        self.threads = [QThread() for i in range(nthread)]
-        self.t_start=[None]*self.nthread
-        self.isRunning=[False]*self.nthread
-        # Create tabs and load the same UI file into each
-        for i in range(self.nthread):
-            #GUI
-            self.tab[i]=loadUi(resource_path('main.ui'))
-            self.tabWidget.addTab(self.tab[i], f'设备{i+1}：桌面版')
-            #self.tab[i].pushButton_start.clicked.connect(lambda thread_id=i: self.start_stop(thread_id))
-            self.tab[i].pushButton_start.clicked.connect(partial(self.start_stop, thread_id=i))
-            self.tab[i].pushButton_clear.clicked.connect(partial(self.click_clear, thread_id=i))
-            self.tab[i].pushButton_restart.clicked.connect(partial(self.click_restart, thread_id=i))
-            self.tab[i].pushButton_reset.clicked.connect(lambda checked=False, thread_id=i: self.click_reset(thread_id))
-            self.tab[i].listWidget.currentItemChanged.connect(partial(self.click_list, thread_id=i))
-            self.tab[i].listWidget.itemDoubleClicked.connect(
-                lambda _item, thread_id=i: self.start_stop(thread_id)
-            )
-            self.tab[i].lineEdit.returnPressed.connect(
-                lambda thread_id=i: self.start_stop(thread_id)
-            )
-            #循环输入框(仅功能15绘卷使用)，默认隐藏
-            self.tab[i].lineEdit_loop.setVisible(False)
-            self.tab[i].label_loop.setVisible(False)
-            #self.tab[i].textBrowser.textChanged.connect(lambda thread_id=i: self.text_changed(thread_id))
-            self.tab[i].textBrowser.textChanged.connect(partial(self.text_changed, thread_id=i))
-            
-            #thread - DON'T initialize workers yet (too slow)
-            self.threads[i].start()  # Start empty thread
-        
+        self.workers = []  # Lazy init - create on worker thread
+        self.threads = []
+        self.t_start=[]
+        self.isRunning=[]
+        #右上角"+"按钮：运行时添加新设备页
+        add_button = QPushButton('+')
+        add_button.setToolTip('添加一个新设备页')
+        add_button.setFixedSize(32, 26)
+        add_button.clicked.connect(self.add_tab)
+        self.tabWidget.setCornerWidget(add_button, Qt.Corner.TopRightCorner)
+        #允许关闭设备页
+        self.tabWidget.setTabsClosable(True)
+        self.tabWidget.tabCloseRequested.connect(lambda index: self.close_tab(index))
         # Load worker list items asynchronously
         # For now, create a dummy worker just to get the function list
         self.template_worker = game.Worker(0)
         for i in range(self.nthread):
-            for item in self.template_worker.func:
-                self.tab[i].listWidget.addItem(item['description'])
-            
-            # Connect worker signals AFTER thread setup
-            # Workers will be created lazily on first use
-        
+            self._create_tab(i)
+
         #self.tabWidget.currentChanged.connect(self.tab_changed)
         # Set the tab widget as the central widget
         self.setCentralWidget(self.tabWidget)
         #自动检测ADB设备
         action.init_thread_variable(nthread)
+
+    def _create_tab(self, thread_id):
+        """创建一个设备页并注册对应的线程、状态槽位。
+
+        所有信号通过lambda捕获页面控件、调用时动态解析页号，
+        这样关闭中间页后其余页的编号变化不会导致错位。"""
+        tab = loadUi(resource_path('main.ui'))
+        self.tab.append(tab)
+        self.tabWidget.addTab(tab, f'设备{thread_id+1}：桌面版')
+        tab.pushButton_start.clicked.connect(lambda *a, t=tab: self.start_stop(self.tab.index(t)))
+        tab.pushButton_clear.clicked.connect(lambda *a, t=tab: self.click_clear(self.tab.index(t)))
+        tab.pushButton_restart.clicked.connect(lambda *a, t=tab: self.click_restart(self.tab.index(t)))
+        tab.pushButton_reset.clicked.connect(lambda *a, t=tab: self.click_reset(self.tab.index(t)))
+        tab.listWidget.currentItemChanged.connect(lambda *_a, t=tab: self.click_list(self.tab.index(t)))
+        tab.listWidget.itemDoubleClicked.connect(
+            lambda _item, t=tab: self.start_stop(self.tab.index(t))
+        )
+        tab.lineEdit.returnPressed.connect(
+            lambda t=tab: self.start_stop(self.tab.index(t))
+        )
+        #循环输入框(仅功能15绘卷使用)，默认隐藏
+        tab.lineEdit_loop.setVisible(False)
+        tab.label_loop.setVisible(False)
+        #六道(功能16)副本/式神联动下拉，默认隐藏，选中六道时才显示
+        tab.label_liudao.setVisible(False)
+        tab.label_shishen.setVisible(False)
+        tab.comboBox_liudao.setVisible(False)
+        tab.comboBox_shishen.setVisible(False)
+        for fuben in self.template_worker.LIUDAO_MAP:
+            tab.comboBox_liudao.addItem(fuben)
+        tab.comboBox_liudao.currentTextChanged.connect(
+            lambda fuben, t=tab: self.update_liudao_shishen(t, fuben)
+        )
+        self.update_liudao_shishen(tab, tab.comboBox_liudao.currentText())
+        tab.textBrowser.textChanged.connect(lambda t=tab: self.text_changed(self.tab.index(t)))
+
+        #thread - DON'T initialize workers yet (too slow)
+        thread = QThread()
+        self.threads.append(thread)
+        thread.start()  # Start empty thread
+        self.workers.append(None)
+        self.t_start.append(None)
+        self.isRunning.append(False)
+        #action里的设备状态槽位同步扩展
+        action.add_thread_slot()
+        #功能列表
+        for item in self.template_worker.func:
+            tab.listWidget.addItem(item['description'])
+        return tab
+
+    def add_tab(self, *_args):
+        """点击"+"新增一个设备页，并切换到该页。"""
+        thread_id = len(self.tab)
+        tab = self._create_tab(thread_id)
+        self.tabWidget.setCurrentIndex(thread_id)
+        tab.textBrowser.append(f'已添加设备{thread_id+1}，请点击"连接ADB"选择模拟器')
+
+    def close_tab(self, thread_id=None):
+        """安全关闭一个设备页：脚本运行中或断开ADB失败时拒绝关闭。
+
+        关闭后同步裁剪所有状态列表，并重排剩余worker的编号，
+        其余设备页不受影响。"""
+        if thread_id is None:
+            thread_id = self.tabWidget.currentIndex()
+        if thread_id < 0 or thread_id >= len(self.tab):
+            return
+        tab = self.tab[thread_id]
+        textBrowser = tab.textBrowser
+        if len(self.tab) <= 1:
+            textBrowser.append('至少保留一个设备页，无法关闭')
+            return
+        if self.isRunning[thread_id]:
+            textBrowser.append('脚本运行中，请先停止再关闭该设备页')
+            return
+        #已连接ADB则先断开（重置分辨率并清空槽位）
+        if action.adb_enable[thread_id]:
+            try:
+                action.reset_resolution(self, thread_id)
+            except Exception as error:
+                #设备已丢失等异常也允许关闭，仅强制清空槽位
+                textBrowser.append(f'断开ADB时出错（{error}），已强制断开')
+                action.devices_tab[thread_id] = None
+                action.adb_enable[thread_id] = False
+        reply = QMessageBox.question(
+            self, '关闭设备页',
+            f'确定关闭 设备{thread_id+1}（{self.tabWidget.tabText(thread_id)}）吗？',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        #停止后台线程（此时空闲，正常退出）
+        worker = self.workers[thread_id]
+        if worker is not None:
+            worker.isRunning = False
+        thread = self.threads[thread_id]
+        thread.quit()
+        thread.wait(2000)
+        #同步移除所有槽位
+        del self.tab[thread_id]
+        del self.workers[thread_id]
+        del self.threads[thread_id]
+        del self.t_start[thread_id]
+        del self.isRunning[thread_id]
+        action.remove_thread_slot(thread_id)
+        self.tabWidget.removeTab(thread_id)
+        tab.deleteLater()
+        #重排剩余worker的编号并重接finished信号，日志/状态路由保持正确
+        for i, wk in enumerate(self.workers):
+            if wk is not None:
+                wk.thread_id = i
+                try:
+                    wk.finished.disconnect()
+                except Exception:
+                    pass
+                wk.finished.connect(partial(self.thread_finished, thread_id=i))
+        #刷新剩余页标题（编号前移）
+        self._refresh_tab_titles()
+
+    def _refresh_tab_titles(self):
+        for i in range(self.tabWidget.count()):
+            device = action.devices_tab[i] if i < len(action.devices_tab) else None
+            if device:
+                self.tabWidget.setTabText(
+                    i, f'设备{i+1}：{action.device_display_name(action.adb_path, device)}'
+                )
+            else:
+                self.tabWidget.setTabText(i, f'设备{i+1}：桌面版')
 
     def save_adb_port(self, port):
         save_adb_port(self.adb_config_path, port)
@@ -149,6 +255,14 @@ class MainWindow(QMainWindow):
         else:
             action.reset_resolution(self)
         mutex.unlock()  # Release the lock
+    #六道：副本下拉变化时，联动刷新式神下拉(只显示该副本对应的式神)
+    def update_liudao_shishen(self, tab, fuben):
+        tab.comboBox_shishen.blockSignals(True)
+        tab.comboBox_shishen.clear()
+        for shishen in self.template_worker.LIUDAO_MAP.get(fuben, []):
+            tab.comboBox_shishen.addItem(shishen)
+        tab.comboBox_shishen.blockSignals(False)
+
     #选择脚本同时设置默认次数
     def click_list(self,thread_id):
         lineEdit=self.tab[thread_id].lineEdit
@@ -171,6 +285,12 @@ class MainWindow(QMainWindow):
         label_loop.setVisible(has_loop)
         if has_loop:
             lineEdit_loop.setText(str(item['loop_default']))
+        #仅need_liudao的功能(目前只有16六道)显示副本/式神下拉
+        has_liudao=item.get('need_liudao', False)
+        self.tab[thread_id].label_liudao.setVisible(has_liudao)
+        self.tab[thread_id].comboBox_liudao.setVisible(has_liudao)
+        self.tab[thread_id].label_shishen.setVisible(has_liudao)
+        self.tab[thread_id].comboBox_shishen.setVisible(has_liudao)
     #自动显示最新日志
     def text_changed(self,thread_id):
         #current tab
@@ -265,6 +385,11 @@ class MainWindow(QMainWindow):
                 self.workers[thread_id].isRunning=True
                 #功能15绘卷：循环轮数上限(None=不限)
                 self.workers[thread_id].hj_loop_max=loop_max
+                #功能16六道：把下拉选择的副本/式神传给worker
+                if self.template_worker.func[index].get('need_liudao', False):
+                    tab=self.tab[thread_id]
+                    self.workers[thread_id].liudao_fuben=tab.comboBox_liudao.currentText()
+                    self.workers[thread_id].liudao_shishen=tab.comboBox_shishen.currentText()
                 pushButton_start.setText('停止')
                 pushButton_restart.setEnabled(False)
                 self.workers[thread_id].start_task.emit(index, cishu_max)

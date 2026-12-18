@@ -8,7 +8,22 @@ class Worker(QObject):
     finished = pyqtSignal(int)
     progress = pyqtSignal(str,int)
     start_task = pyqtSignal(int, int)  # Signal to start task with parameters
-    
+
+    #六道之门：副本→式神映射（界面两个下拉联动用，顺序即显示顺序）
+    LIUDAO_MAP = {
+        '月之海': ['酒吞童子', '椒图', '凤凰火'],
+        '真言塔': ['荒川之主', '骨女', '狸猫'],
+        '孔雀国': ['小鹿男', '妖狐', '觉'],
+        '净佛刹': ['茨木童子', '雪女', '河童'],
+        '错季森': ['青行灯', '姑获鸟', '三尾狐'],
+        '香行域': ['大天狗', '白狼', '萤草'],
+    }
+    #六道脚本注册表：(副本, 式神) -> Worker方法名。
+    #每个组合的打法都不同，逐个实现：写好一个脚本方法(如 def liudao_yuezhihai_jiutun)，
+    #在这里登记一行即可启用；未登记/方法不存在的组合运行时会提示"脚本未完成"。
+    #例如将来做好了月之海·酒吞童子：
+    # LIUDAO_SCRIPTS = {('月之海', '酒吞童子'): 'liudao_yuezhihai_jiutun'}
+    LIUDAO_SCRIPTS = {}
     def __init__(self,thread_id=None,index=None,cishu_max=None,load_images=True):
         super().__init__()
         self.game_name='yys'
@@ -30,12 +45,16 @@ class Worker(QObject):
         {'description':'12 秘境召唤','func_name':self.mijing,'count_default':'inf'},\
         {'description':'13 妖气封印/秘闻','func_name':self.yaoqi,'count_default':10},\
         {'description':'14 契灵boss（单刷）','func_name':self.qilingdanren,'count_default':200},\
-        {'description':'15 绘卷（探索+结界突破循环）','func_name':self.huijuan,'count_default':25,'loop_default':'inf'}]
+        {'description':'15 绘卷（探索+结界突破循环）','func_name':self.huijuan,'count_default':25,'loop_default':'inf'},\
+        {'description':'16 六道','func_name':self.liudao,'count_default':20,'need_liudao':True}]
         #功能序号
         self.index=index
         self.cishu_max=cishu_max
         #功能15绘卷专用：循环轮数上限(探索N次+突破1次=1轮)。None=不限循环
         self.hj_loop_max=None
+        #功能16六道专用：副本/式神选择（界面下拉传入，默认月之海第一个式神）
+        self.liudao_fuben='月之海'
+        self.liudao_shishen=self.LIUDAO_MAP['月之海'][0]
         self.isRunning=False
         #读取文件
         self.imgs = action.load_imgs(self.game_name)
@@ -133,6 +152,24 @@ class Worker(QObject):
     ####################################################
     #以下是脚本功能代码
     ####################################################
+    #六道(16)：入口分发。每个(副本, 式神)组合打法不同，脚本在LIUDAO_SCRIPTS注册
+    def liudao(self):
+        fuben = getattr(self, 'liudao_fuben', '')
+        shishen = getattr(self, 'liudao_shishen', '')
+        self.message_output(f'六道：副本={fuben}，式神={shishen}')
+        if fuben not in self.LIUDAO_MAP:
+            self.message_output(f'未知的六道副本：{fuben}')
+            return
+        if shishen not in self.LIUDAO_MAP[fuben]:
+            self.message_output(f'{fuben} 下没有式神 {shishen}')
+            return
+        handler_name = self.LIUDAO_SCRIPTS.get((fuben, shishen))
+        handler = getattr(self, handler_name) if handler_name else None
+        if handler is None:
+            self.message_output(f'【{fuben}·{shishen}】的脚本未完成，正在加紧创造中，敬请期待！')
+            return
+        handler()
+
     #结节突破
     def tupo(self):
         last_click=''

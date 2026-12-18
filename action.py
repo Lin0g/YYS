@@ -43,6 +43,18 @@ def init_thread_variable(nthread):
     adb_enable=[False]*nthread
 
 
+def add_thread_slot():
+    """动态扩展一个设备槽位（配合主窗口"+"按钮添加设备页）。"""
+    devices_tab.append(None)
+    adb_enable.append(False)
+
+
+def remove_thread_slot(thread_id):
+    """删除一个设备槽位（配合主窗口关闭设备页），所有列表同步裁剪。"""
+    del devices_tab[thread_id]
+    del adb_enable[thread_id]
+
+
 def parse_adb_devices(output):
     """Return usable device IDs from the output of ``adb devices``."""
     devices = []
@@ -783,9 +795,10 @@ def startup(window):
     c,d = downright
     monitor = {"top": b, "left": a, "width": c, "height": d}
 
-def reset_resolution(window):
+def reset_resolution(window, thread_id=None):
     global adb_enable, devices_tab, adb_path
-    thread_id = window.tabWidget.currentIndex()
+    if thread_id is None:
+        thread_id = window.tabWidget.currentIndex()
     textBrowser=window.tab[thread_id].textBrowser
     pushButton_restart=window.tab[thread_id].pushButton_restart
     if adb_enable[thread_id]:
